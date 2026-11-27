@@ -15,7 +15,7 @@ Chunx lets two users share files of any size — even multiple gigabytes — wit
 2. **Share the code** — The sender gives the code to a friend through any chat or messaging app.
 3. **Join the session** — The friend opens the same site, enters the code, and clicks "Join Session".
 4. **Pick a file** — The sender selects or drags a file onto the page.
-5. **Direct transfer** — The file is split into small chunks and sent peer-to-peer. The receiver writes each chunk straight to disk, so memory stays low even for very large files.
+5. **Direct transfer** — The file is split into small chunks and sent peer-to-peer. On Chrome/Edge the receiver clicks "Save", picks a location, and each chunk is written straight to disk, so memory stays low even for very large files. On Firefox/Safari the chunks are collected in memory and downloaded when the transfer finishes.
 
 ## Tech Stack
 
@@ -25,7 +25,7 @@ Chunx lets two users share files of any size — even multiple gigabytes — wit
 | Signaling Server | Node.js + `ws` (WebSockets) |
 | Peer-to-Peer | WebRTC (`RTCPeerConnection` + `DataChannel`) |
 | File reading (sender) | Browser File API (`file.slice()`) |
-| File writing (receiver) | StreamSaver.js (writes chunks to disk via service worker) |
+| File writing (receiver) | File System Access API (`showSaveFilePicker`, Chrome/Edge), in-memory Blob download fallback (Firefox/Safari) |
 | Network traversal | Google STUN server (no TURN) |
 
 ## Folder Structure
@@ -37,17 +37,16 @@ chunx/
 │   │   ├── signalingClient.ts    # WebSocket wrapper for signaling
 │   │   ├── peerConnection.ts     # WebRTC peer connection wrapper
 │   │   ├── fileSender.ts         # Reads file in chunks, sends with backpressure control
-│   │   └── fileReceiver.ts       # Receives chunks, writes to disk via StreamSaver
+│   │   └── fileReceiver.ts       # Receives chunks, writes to disk (File System Access API) or Blob fallback
 │   ├── components/
 │   │   ├── DropZone.tsx          # Drag-and-drop / click-to-browse file picker
 │   │   ├── ProgressBar.tsx       # Progress bar display
-│   │   └── Modal.tsx             # Warning modal for multiple file drops
-│   ├── pages/
-│   │   ├── _app.tsx              # App wrapper, sets up StreamSaver
-│   │   ├── index.tsx             # Home page (create / join session)
-│   │   └── session/[code].tsx    # Session page (WebRTC + file transfer)
-│   └── public/
-│       └── mitm.html             # StreamSaver service worker bridge
+│   │   ├── Modal.tsx             # Warning modal for multiple file drops
+│   │   └── ui/beams-background.tsx  # Animated background
+│   └── pages/
+│       ├── _app.tsx              # App wrapper (global styles + background)
+│       ├── index.tsx             # Home page (create / join session)
+│       └── session/[code].tsx    # Session page (WebRTC + file transfer)
 │
 └── signaling-server/             # Node.js signaling server (port 8081)
     └── src/
