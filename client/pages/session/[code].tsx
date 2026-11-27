@@ -194,7 +194,12 @@ export default function SessionPage() {
             if (prev.phase !== 'incoming') return prev
             return { phase: 'receiving', fileName: prev.fileName, progress: 0 }
         })
-        await receiverRef.current.acceptFile()
+        const accepted = await receiverRef.current.acceptFile()
+        if (!accepted) {
+            // User cancelled the save dialog — file declined, back to idle.
+            setTransfer({ phase: 'idle' })
+            setPhase('connected')
+        }
     }
 
     function leaveSession() {

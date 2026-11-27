@@ -18,8 +18,11 @@ function slowWritable(delayMs = 10) {
   const log: string[] = []
   let inFlight = 0
   let maxInFlight = 0
+  let signalFirstWrite = () => {}
+  const firstWrite = new Promise<void>((r) => { signalFirstWrite = r })
   const writable = {
     async write(data: Uint8Array) {
+      signalFirstWrite()
       inFlight++
       maxInFlight = Math.max(maxInFlight, inFlight)
       await new Promise((r) => setTimeout(r, delayMs))
@@ -29,7 +32,7 @@ function slowWritable(delayMs = 10) {
     close: vi.fn(async () => { log.push('close') }),
     abort: vi.fn(async () => {}),
   }
-  return { writable, log, maxInFlight: () => maxInFlight }
+  return { writable, log, firstWrite, maxInFlight: () => maxInFlight }
 }
 
 function installSavePicker(writable: object) {
@@ -98,6 +101,117 @@ describe('FileReceiver (native File System Access path)', () => {
     expect(onComplete).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps order when chunks keep arriving while buffered chunks are being flushed', async () => {
+    const { writable, log, firstWrite, maxInFlight } = slowWritable(10)
+    installSavePicker(writable)
+    const receiver = new FileReceiver()
+    const onComplete = vi.fn()
+    receiver.onReceiveComplete(onComplete)
+    receiver.onIncomingFileReceived(() => {})
+
+    // User is slow to click Save: three chunks are buffered.
+    await Promise.all([fileStart(6), chunk(1), chunk(2), chunk(3)].map((m) => receiver.handleMessage(m)))
+
+    // User clicks Save; while the buffer is being flushed, the rest arrives.
+    const accepted = receiver.acceptFile()
+    await firstWrite
+    const rest = [chunk(4), chunk(5), chunk(6), FILE_END].map((m) => receiver.handleMessage(m))
+
+    expect(await accepted).toBe(true)
+    await Promise.all(rest)
+
+    expect(maxInFlight()).toBe(1)
+    expect(log).toEqual(['write:1', 'write:2', 'write:3', 'write:4', 'write:5', 'write:6', 'close'])
+    expect(onComplete).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('FileReceiver (save picker cancelled or failing)', () => {
+  function spyOnBlobDownload() {
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:test')
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    return { createObjectURL, click }
+  }
+
+  function installPicker(impl: () => Promise<unknown>) {
+    Object.defineProperty(window, 'showSaveFilePicker', { value: vi.fn(impl), configurable: true })
+  }
+
+  it('declines the file when the user cancels the picker: nothing is saved', async () => {
+    installPicker(async () => { throw new DOMException('The user aborted a request.', 'AbortError') })
+    const download = spyOnBlobDownload()
+    const receiver = new FileReceiver()
+    const onComplete = vi.fn()
+    const onProgress = vi.fn()
+    receiver.onReceiveComplete(onComplete)
+    receiver.onIncomingFileReceived(() => {})
+
+    await receiver.handleMessage(fileStart(3))
+    await receiver.handleMessage(chunk(1))
+    receiver.onReceiveProgress(onProgress)
+
+    expect(await receiver.acceptFile()).toBe(false)
+
+    // Rest of the declined transfer is ignored.
+    await Promise.all([receiver.handleMessage(chunk(2)), receiver.handleMessage(chunk(3)), receiver.handleMessage(FILE_END)])
+
+    expect(onProgress).not.toHaveBeenCalled()
+    expect(onComplete).not.toHaveBeenCalled()
+    expect(download.createObjectURL).not.toHaveBeenCalled()
+    expect(download.click).not.toHaveBeenCalled()
+  })
+
+  it('declines when cancelled after FILE_END already arrived', async () => {
+    installPicker(async () => { throw new DOMException('cancelled', 'AbortError') })
+    const download = spyOnBlobDownload()
+    const receiver = new FileReceiver()
+    const onComplete = vi.fn()
+    receiver.onReceiveComplete(onComplete)
+    receiver.onIncomingFileReceived(() => {})
+
+    await Promise.all([receiver.handleMessage(fileStart(1)), receiver.handleMessage(chunk(1)), receiver.handleMessage(FILE_END)])
+
+    expect(await receiver.acceptFile()).toBe(false)
+    expect(onComplete).not.toHaveBeenCalled()
+    expect(download.click).not.toHaveBeenCalled()
+  })
+
+  it('receives the next file normally after one was declined', async () => {
+    installPicker(async () => { throw new DOMException('cancelled', 'AbortError') })
+    const receiver = new FileReceiver()
+    const onComplete = vi.fn()
+    receiver.onReceiveComplete(onComplete)
+    receiver.onIncomingFileReceived(() => {})
+
+    await receiver.handleMessage(fileStart(1))
+    expect(await receiver.acceptFile()).toBe(false)
+    await Promise.all([receiver.handleMessage(chunk(9)), receiver.handleMessage(FILE_END)])
+
+    const { writable, log } = slowWritable(1)
+    installSavePicker(writable)
+    await receiver.handleMessage(fileStart(2))
+    expect(await receiver.acceptFile()).toBe(true)
+    await Promise.all([receiver.handleMessage(chunk(1)), receiver.handleMessage(chunk(2)), receiver.handleMessage(FILE_END)])
+
+    expect(log).toEqual(['write:1', 'write:2', 'close'])
+    expect(onComplete).toHaveBeenCalledTimes(1)
+  })
+
+  it('still falls back to a blob download when the picker fails for another reason', async () => {
+    installPicker(async () => { throw new DOMException('not allowed', 'SecurityError') })
+    const download = spyOnBlobDownload()
+    const receiver = new FileReceiver()
+    const onComplete = vi.fn()
+    receiver.onReceiveComplete(onComplete)
+    receiver.onIncomingFileReceived(() => {})
+
+    await Promise.all([receiver.handleMessage(fileStart(1)), receiver.handleMessage(chunk(1)), receiver.handleMessage(FILE_END)])
+
+    expect(await receiver.acceptFile()).toBe(true)
+    expect(download.click).toHaveBeenCalledTimes(1)
+    expect(onComplete).toHaveBeenCalledWith('out.bin')
+  })
 })
 
 describe('FileReceiver (blob fallback)', () => {
