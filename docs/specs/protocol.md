@@ -15,18 +15,41 @@ Every message is a JSON object with a `type` field.
 
 | Direction | `type` | Fields | Notes |
 |---|---|---|---|
-| C→S | `CREATE_SESSION` | — | Server replies `SESSION_CREATED` |
-| C→S | `JOIN_SESSION` | `code` | Reply `SESSION_JOINED`, `SESSION_NOT_FOUND` or `SESSION_FULL` (max 2 peers). The other peer gets `PEER_JOINED` |
-| C→S, S→C | `OFFER` / `ANSWER` | `sdp: RTCSessionDescriptionInit` | Forwarded to the other peer unchanged |
-| C→S, S→C | `ICE_CANDIDATE` | `candidate: RTCIceCandidateInit` | Forwarded to the other peer unchanged |
-| S→C | `SESSION_CREATED` / `SESSION_JOINED` | `code` | |
-| S→C | `PEER_JOINED`, `SESSION_NOT_FOUND`, `SESSION_FULL`, `PEER_DISCONNECTED` | — | `PEER_DISCONNECTED` is sent when the other peer's socket closes |
+| C→S | `CREATE_SESSION` | — | Server replies `SESSION_CREATED`. The creator is **not** a member: the session starts empty |
+| C→S | `JOIN_SESSION` | `code` | Reply `JOINED`, `SESSION_NOT_FOUND` or `SESSION_FULL`. Every other member gets `PEER_JOINED`. Ignored from a socket that is already a member |
+| C→S | `OFFER` / `ANSWER` | `to`, `sdp: RTCSessionDescriptionInit` | Routed to member `to` as `{ type, from, sdp }` |
+| C→S | `ICE_CANDIDATE` | `to`, `candidate: RTCIceCandidateInit` | Routed to member `to` as `{ type, from, candidate }` |
+| C→S | `BROADCAST_CLAIM` / `BROADCAST_RELEASE` | — | Broadcast lock, see below |
+| S→C | `SESSION_CREATED` | `code` | |
+| S→C | `JOINED` | `peerId`, `peers: string[]`, `broadcastHolder: string \| null` | Your own ID, the IDs of the members already there, and who holds the lock |
+| S→C | `PEER_JOINED` / `PEER_LEFT` | `peerId` | Sent to every other member when someone joins, or when their socket closes |
+| S→C | `SESSION_NOT_FOUND`, `SESSION_FULL` | — | Full means the session already has `MAX_PEERS` members |
+| S→C | `OFFER` / `ANSWER` | `from`, `sdp` | |
+| S→C | `ICE_CANDIDATE` | `from`, `candidate` | |
+| S→C | `BROADCAST_GRANTED` | — | To the claimer |
+| S→C | `BROADCAST_DENIED` | `holder` | To the claimer; `holder` is the current holder's `peerId` |
+| S→C | `BROADCAST_STATE` | `holder: string \| null` | To every member whenever the holder changes |
 | S→C / C→S | `PING` / `PONG` | — | Heartbeat every 30 s. A socket that misses a round is terminated |
 
-Session flow:
-1. "Create" opens a temporary socket and sends `CREATE_SESSION`. It closes that socket when the code arrives; the session outlives it.
+**Peer IDs.** The server assigns each member a `peerId` when it joins: 8 random base64url characters, unique within the session, carrying nothing about the user. A socket belongs to at most one session.
+
+**Routing.** The server never reads SDP or ICE payloads. It rebuilds the message with the sender's `from` in place of `to`, so other fields are not forwarded. A message with a missing or unknown `to`, addressed to the sender itself, or sent by a socket that isn't a member is dropped.
+
+**Broadcast lock.** One member per session may broadcast at a time.
+- `BROADCAST_CLAIM` when the lock is free: the claimer gets `BROADCAST_GRANTED`, then every member (claimer included) gets `BROADCAST_STATE { holder }`.
+- Claim by the current holder: `BROADCAST_GRANTED` again, no state message. Claim by anyone else: `BROADCAST_DENIED { holder }`.
+- `BROADCAST_RELEASE` from the holder frees the lock and every member gets `BROADCAST_STATE { holder: null }`; from anyone else it is ignored.
+- If the holder's socket closes, the remaining members get `PEER_LEFT` and then `BROADCAST_STATE { holder: null }`.
+
+**Limits** (`signaling-server/src/config.ts`, overridable by environment variable):
+- `MAX_PEERS` (default 8): members per session.
+- `SESSION_TTL_MS` (default 60 000): a session with no members is deleted after this long. The timer starts at creation and whenever the last member leaves, and a join cancels it.
+- There is no limit on how many sessions one IP address can create; the TTL only bounds how long unused ones live.
+
+Session flow (1:1 client, until mesh connections land in 2.2):
+1. "Create" opens a temporary socket and sends `CREATE_SESSION`. It closes that socket when the code arrives; the empty session waits up to `SESSION_TTL_MS` for its first member.
 2. Both roles then open a fresh socket on `/session/[code]` and send `JOIN_SESSION`.
-3. When the answerer joins, the initiator gets `PEER_JOINED`. It creates the DataChannel and sends `OFFER`.
+3. The initiator connects to the first other member it learns of, from `JOINED.peers` or a later `PEER_JOINED`: it creates the DataChannel and sends `OFFER { to }`. The answerer replies to the first `OFFER` it gets, to its `from`. Later members are ignored, and only a `PEER_LEFT` for the connected peer ends the session.
 
 ## 2. DataChannel
 
