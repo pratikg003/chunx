@@ -95,6 +95,12 @@ export class PeerConnection {
   }
 
   getDataChannel(): RTCDataChannel | null { return this.dc }
+
+  /** Send a JSON control message to the peer. Does nothing if the channel isn't open. */
+  sendControl(msg: DataChannelControlMessage) {
+    if (this.dc?.readyState === 'open') this.dc.send(JSON.stringify(msg))
+  }
+
   onOpen(cb: () => void) {
     this.onChannelOpen = cb
     if (this.dc?.readyState === 'open') cb()

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
 import { handleClose, handleMessage } from './relay';
-import type { ServerMessage } from './types';
+import type { ServerMessage } from './protocol';
 
 interface FakeSocket {
     readyState: number;

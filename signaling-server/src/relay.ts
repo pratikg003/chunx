@@ -1,6 +1,7 @@
 import { WebSocket } from "ws";
 import { createSession, getOtherPeer, joinSession, removePeer } from "./sessionManager";
-import { ClientMessage, send } from "./types";
+import type { ClientMessage } from "./protocol";
+import { send } from "./send";
 
 
 export function handleMessage(ws: WebSocket, raw: string) {

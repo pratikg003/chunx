@@ -1,4 +1,8 @@
-import { WebSocket } from 'ws';
+// Signaling protocol: the single definition of every message exchanged over
+// the signaling WebSocket. See docs/specs/protocol.md.
+//
+// The client imports this file type-only (`import type` via the `@signaling/*`
+// tsconfig path), so it must contain types only and import nothing.
 
 // Messages CLIENT ----> SERVER
 export type ClientMessage =
@@ -21,11 +25,3 @@ export type ServerMessage =
     | { type: 'ICE_CANDIDATE'; candidate: RTCIceCandidateInit }
     | { type: 'PEER_DISCONNECTED' }
     | { type: 'PING' }; // Heartbeat request
-
-
-// Helper function to send messages from the server to the client
-export function send(ws: WebSocket, message: ServerMessage) {
-    if (ws.readyState === ws.OPEN) {
-        ws.send(JSON.stringify(message));
-    }
-}

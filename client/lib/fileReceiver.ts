@@ -1,4 +1,5 @@
-import { ReceiveProgress } from './types'
+import { decodeFrame, isTransferId } from './frame'
+import { CancelReason, ReceiveProgress } from './types'
 
 // ============================================================================
 // TYPES
@@ -8,7 +9,13 @@ export interface IncomingFileMeta {
   name: string
   size: number
   mimeType: string
-  totalChunks: number
+  chunkCount: number
+}
+
+export interface TransferCancelled {
+  transferId: string
+  fileName: string
+  reason: CancelReason
 }
 
 /**
@@ -27,12 +34,31 @@ type WriteStrategy =
   | { type: 'native'; writable: FSWritable }
   | { type: 'blob'; chunks: Uint8Array[]; mimeType: string }
 
+/** The transfer described by the last valid MANIFEST. */
+interface Transfer {
+  transferId: string
+  name: string
+  size: number
+  mimeType: string
+  chunkSize: number
+  chunkCount: number
+  nextIndex: number // index of the next chunk we expect
+  // declined: user cancelled the save picker; failed: protocol or write error.
+  // Either way, the rest of this transfer's messages are dropped.
+  status: 'active' | 'declined' | 'failed'
+}
+
 // ============================================================================
 // FILE RECEIVER
 //
+// Protocol v2 (docs/specs/protocol.md): MANIFEST, then one binary frame per
+// chunk, then FILE_END. Every frame carries the transferId and chunkIndex;
+// a frame for the current transfer at an unexpected index or with the wrong
+// length fails the transfer instead of corrupting the file.
+//
 // Two write strategies:
 // 1. Native File System Access API (Chrome/Edge) — streams directly to disk.
-//    Requires a user gesture to call showSaveFilePicker(), so FILE_START
+//    Requires a user gesture to call showSaveFilePicker(), so MANIFEST
 //    emits onIncomingFile. The session page shows a "Save" button; clicking
 //    it calls acceptFile() which opens the picker.
 //
@@ -45,19 +71,17 @@ type WriteStrategy =
 // ============================================================================
 
 export class FileReceiver {
+  private transfer: Transfer | null = null
   private strategy: WriteStrategy | null = null
   private pendingChunks: Uint8Array[] = []
-  private totalBytes = 0
   private bytesReceived = 0
-  private fileName = ''
-  private mimeType = ''
   private transferDone = false // FILE_END arrived before user accepted
-  private declined = false // user cancelled the save picker; drop the rest of this file
 
   // Callbacks
   private onProgress: ((p: ReceiveProgress) => void) | null = null
   private onComplete: ((fileName: string) => void) | null = null
   private onIncomingFile: ((meta: IncomingFileMeta) => void) | null = null
+  private onCancelled: ((c: TransferCancelled) => void) | null = null
 
   // Sequential task queue. Incoming messages and the post-accept flush both run
   // through it, so writes never overlap and always happen in arrival order.
@@ -72,11 +96,18 @@ export class FileReceiver {
   onReceiveComplete(cb: (fileName: string) => void) { this.onComplete = cb }
 
   /**
-   * Called when FILE_START arrives and the native File System Access API is
+   * Called when MANIFEST arrives and the native File System Access API is
    * available. The session page should show an accept prompt; clicking it
    * must call acceptFile() from within the click handler (user gesture).
    */
   onIncomingFileReceived(cb: (meta: IncomingFileMeta) => void) { this.onIncomingFile = cb }
+
+  /**
+   * Called when this side gives up on a transfer: the user declined the save
+   * picker, or the transfer failed. The session page tells the sender with a
+   * FILE_CANCEL message.
+   */
+  onTransferCancelled(cb: (c: TransferCancelled) => void) { this.onCancelled = cb }
 
   // ---------------------------------------------------------------------------
   // acceptFile — called from a click handler (user gesture context)
@@ -89,6 +120,7 @@ export class FileReceiver {
    * Any other picker failure falls back to a blob download.
    */
   async acceptFile(): Promise<boolean> {
+    const transferId = this.transfer?.transferId
     // The picker must be opened right away (user-gesture requirement), but
     // everything that touches receiver state is queued behind the messages
     // already in flight.
@@ -96,15 +128,16 @@ export class FileReceiver {
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const handle = await (window as any).showSaveFilePicker({
-        suggestedName: this.fileName,
+        suggestedName: this.transfer?.name ?? 'incoming_file',
       })
       writable = await handle.createWritable()
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') {
         // User pressed Cancel in the picker — decline the file, don't save it.
         return this.enqueue(async () => {
-          console.log('[RECEIVER] Save cancelled, declining file:', this.fileName)
-          this.decline()
+          if (!this.isActive(transferId)) return false
+          console.log('[RECEIVER] Save cancelled, declining file:', this.transfer!.name)
+          this.cancel('declined')
           return false
         })
       }
@@ -112,18 +145,24 @@ export class FileReceiver {
       // Picker unavailable or failed for another reason — fall back to blob
       console.warn('[RECEIVER] showSaveFilePicker failed, falling back to blob download', err)
       return this.enqueue(async () => {
-        this.strategy = { type: 'blob', chunks: [...this.pendingChunks], mimeType: this.mimeType }
+        if (!this.isActive(transferId)) return false
+        this.strategy = { type: 'blob', chunks: [...this.pendingChunks], mimeType: this.transfer!.mimeType }
         this.pendingChunks = []
 
         if (this.transferDone) {
           this.downloadBlob()
-          this.onComplete?.(this.fileName)
+          this.onComplete?.(this.transfer!.name)
         }
         return true
       })
     }
 
     return this.enqueue(async () => {
+      if (!this.isActive(transferId)) {
+        // The transfer failed or was replaced while the picker was open.
+        writable.abort().catch(() => {})
+        return false
+      }
       try {
         // Flush chunks that arrived while waiting for the user to click
         for (const chunk of this.pendingChunks) {
@@ -136,31 +175,54 @@ export class FileReceiver {
         if (this.transferDone) {
           await writable.close()
           this.strategy = null
-          this.onComplete?.(this.fileName)
+          this.onComplete?.(this.transfer!.name)
         }
         return true
       } catch (err) {
         console.error('[RECEIVER] Writing to the chosen file failed:', err)
         writable.abort().catch(() => {})
-        this.decline()
+        this.strategy = null
+        this.cancel('failed')
         return false
       }
     })
   }
 
-  /** Drop the current file: discard buffered data and ignore its remaining messages. */
-  private decline() {
-    this.declined = true
+  private isActive(transferId: string | undefined): boolean {
+    return !!this.transfer && this.transfer.transferId === transferId && this.transfer.status === 'active'
+  }
+
+  /**
+   * Give up on the current transfer: discard written and buffered data, drop
+   * its remaining messages, and report it so the sender can be told.
+   */
+  private cancel(reason: CancelReason) {
+    const t = this.transfer
+    if (!t || t.status !== 'active') return
+    if (this.strategy?.type === 'native') {
+      this.strategy.writable.abort().catch(() => {})
+    }
+    t.status = reason
     this.strategy = null
     this.pendingChunks = []
     this.transferDone = false
+    this.onCancelled?.({ transferId: t.transferId, fileName: t.name, reason })
+  }
+
+  private fail(why: string): false {
+    console.error('[RECEIVER] Transfer failed:', why)
+    this.cancel('failed')
+    return false
   }
 
   // ---------------------------------------------------------------------------
   // Task queue — sequential processing
   // ---------------------------------------------------------------------------
 
-  /** Public API: enqueue a DataChannel message for processing. */
+  /**
+   * Public API: enqueue a DataChannel message for processing. Resolves to
+   * false if the message was rejected (malformed, foreign or unexpected).
+   */
   handleMessage(data: unknown): Promise<boolean> {
     return this.enqueue(() => this._processMessage(data)).catch((err) => {
       console.error('[RECEIVER] Error processing message:', err)
@@ -193,86 +255,119 @@ export class FileReceiver {
   private async _processMessage(data: any): Promise<boolean> {
     // Control messages (JSON parsed by peerConnection.ts)
     if (data && data.type) {
-      if (data.type === 'FILE_START') {
-        await this.handleFileStart(data)
-        return true
-      }
-      if (data.type === 'FILE_END') {
-        await this.handleFileEnd()
-        return true
-      }
+      if (data.type === 'MANIFEST') return this.handleManifest(data)
+      if (data.type === 'FILE_END') return this.handleFileEnd(data)
+      return false
     }
 
-    // Binary chunk
+    // Binary chunk frame
     if (data instanceof ArrayBuffer) {
-      await this.handleChunk(data)
-      return true
+      return this.handleFrame(data)
     }
 
     return false
   }
 
   // ---------------------------------------------------------------------------
-  // FILE_START
+  // MANIFEST
   // ---------------------------------------------------------------------------
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async handleFileStart(msg: any) {
-    // Reset state for new transfer
-    this.fileName = msg.name || msg.fileName || 'incoming_file'
-    this.totalBytes = msg.size || msg.fileSize || 0
-    this.mimeType = msg.mimeType || 'application/octet-stream'
+  private async handleManifest(msg: any): Promise<boolean> {
+    const valid =
+      isTransferId(msg.transferId) &&
+      typeof msg.name === 'string' &&
+      Number.isSafeInteger(msg.size) && msg.size >= 0 &&
+      Number.isSafeInteger(msg.chunkSize) && msg.chunkSize > 0 &&
+      msg.chunkCount === Math.ceil(msg.size / msg.chunkSize)
+    if (!valid) {
+      console.warn('[RECEIVER] Ignoring malformed MANIFEST:', msg)
+      return false
+    }
+
+    // A new transfer replaces any unfinished one.
+    if (this.strategy?.type === 'native') {
+      this.strategy.writable.abort().catch(() => {})
+    }
+
+    this.transfer = {
+      transferId: msg.transferId,
+      name: msg.name || 'incoming_file',
+      size: msg.size,
+      mimeType: typeof msg.mimeType === 'string' && msg.mimeType ? msg.mimeType : 'application/octet-stream',
+      chunkSize: msg.chunkSize,
+      chunkCount: msg.chunkCount,
+      nextIndex: 0,
+      status: 'active',
+    }
     this.bytesReceived = 0
     this.pendingChunks = []
     this.strategy = null
     this.transferDone = false
-    this.declined = false
 
-    console.log('[RECEIVER] FILE_START:', {
-      name: this.fileName,
-      size: this.totalBytes,
-      mimeType: this.mimeType,
-      nativeFS: this.supportsNativeFS(),
-    })
+    const t = this.transfer
+    console.log('[RECEIVER] MANIFEST:', { ...t, nativeFS: this.supportsNativeFS() })
 
     if (this.supportsNativeFS()) {
       // Emit to UI — the user must click "Save" to provide a user gesture
       // for showSaveFilePicker(). Chunks will buffer until then.
-      this.onIncomingFile?.({
-        name: this.fileName,
-        size: this.totalBytes,
-        mimeType: this.mimeType,
-        totalChunks: msg.totalChunks || 0,
-      })
+      this.onIncomingFile?.({ name: t.name, size: t.size, mimeType: t.mimeType, chunkCount: t.chunkCount })
     } else {
       // No native FS support — auto-accept with blob accumulation
       console.log('[RECEIVER] Using blob fallback (no showSaveFilePicker)')
-      this.strategy = { type: 'blob', chunks: [], mimeType: this.mimeType }
+      this.strategy = { type: 'blob', chunks: [], mimeType: t.mimeType }
     }
+    return true
   }
 
   // ---------------------------------------------------------------------------
-  // Binary chunk
+  // Binary chunk frame
   // ---------------------------------------------------------------------------
 
-  private async handleChunk(data: ArrayBuffer) {
-    if (this.declined) return
+  private async handleFrame(data: ArrayBuffer): Promise<boolean> {
+    let frame
+    try {
+      frame = decodeFrame(data)
+    } catch (err) {
+      console.warn('[RECEIVER] Dropping malformed frame:', (err as Error).message)
+      return false
+    }
 
-    const chunk = new Uint8Array(data)
+    const t = this.transfer
+    if (!t || frame.transferId !== t.transferId) {
+      console.warn('[RECEIVER] Dropping frame for unknown transfer', frame.transferId)
+      return false
+    }
+    if (t.status !== 'active') return true // rest of a declined/failed transfer
+
+    if (frame.chunkIndex !== t.nextIndex) {
+      return this.fail(`expected chunk ${t.nextIndex}, got ${frame.chunkIndex}`)
+    }
+    const expectedLength = Math.min(t.chunkSize, t.size - frame.chunkIndex * t.chunkSize)
+    if (frame.chunkIndex >= t.chunkCount || frame.payload.byteLength !== expectedLength) {
+      return this.fail(`chunk ${frame.chunkIndex} has ${frame.payload.byteLength} bytes, expected ${expectedLength}`)
+    }
+
+    const chunk = frame.payload
+    t.nextIndex++
     this.bytesReceived += chunk.byteLength
 
     this.onProgress?.({
       bytesReceived: this.bytesReceived,
-      totalBytes: this.totalBytes,
-      percent: Math.round((this.bytesReceived / this.totalBytes) * 100),
-      fileName: this.fileName,
+      totalBytes: t.size,
+      percent: Math.round((this.bytesReceived / t.size) * 100),
+      fileName: t.name,
     })
 
     if (this.strategy) {
       if (this.strategy.type === 'native') {
         // Write directly to disk. Awaiting is safe here — the native FS
         // API resolves promptly.
-        await this.strategy.writable.write(chunk)
+        try {
+          await this.strategy.writable.write(chunk)
+        } catch (err) {
+          return this.fail(`write failed: ${err}`)
+        }
       } else {
         // Blob path — accumulate in memory
         this.strategy.chunks.push(chunk)
@@ -281,36 +376,51 @@ export class FileReceiver {
       // No strategy yet — user hasn't clicked "Save" yet. Buffer in memory.
       this.pendingChunks.push(chunk)
     }
+    return true
   }
 
   // ---------------------------------------------------------------------------
   // FILE_END
   // ---------------------------------------------------------------------------
 
-  private async handleFileEnd() {
-    if (this.declined) {
-      console.log('[RECEIVER] FILE_END for declined file, ignoring')
-      return
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async handleFileEnd(msg: any): Promise<boolean> {
+    const t = this.transfer
+    if (!t || msg.transferId !== t.transferId) {
+      console.warn('[RECEIVER] Ignoring FILE_END for unknown transfer', msg.transferId)
+      return false
+    }
+    if (t.status !== 'active') {
+      console.log(`[RECEIVER] FILE_END for ${t.status} file, ignoring`)
+      return true
+    }
+    if (t.nextIndex !== t.chunkCount) {
+      return this.fail(`FILE_END after ${t.nextIndex} of ${t.chunkCount} chunks`)
     }
 
-    console.log('[RECEIVER] FILE_END, bytes:', this.bytesReceived, '/', this.totalBytes)
+    console.log('[RECEIVER] FILE_END, bytes:', this.bytesReceived, '/', t.size)
 
     if (this.strategy) {
       if (this.strategy.type === 'native') {
-        await this.strategy.writable.close()
+        try {
+          await this.strategy.writable.close()
+        } catch (err) {
+          return this.fail(`closing the file failed: ${err}`)
+        }
         console.log('[RECEIVER] Native file saved')
         this.strategy = null
       } else {
         // Blob path — trigger browser download
         this.downloadBlob()
       }
-      this.onComplete?.(this.fileName)
+      this.onComplete?.(t.name)
     } else {
       // FILE_END arrived before the user clicked "Save".
       // Mark as done — acceptFile() will finalize when called.
       console.log('[RECEIVER] FILE_END arrived before accept — waiting for user')
       this.transferDone = true
     }
+    return true
   }
 
   // ---------------------------------------------------------------------------
@@ -318,14 +428,14 @@ export class FileReceiver {
   // ---------------------------------------------------------------------------
 
   private downloadBlob() {
-    if (!this.strategy || this.strategy.type !== 'blob') return
+    if (!this.strategy || this.strategy.type !== 'blob' || !this.transfer) return
 
     const blob = new Blob(this.strategy.chunks as BlobPart[], { type: this.strategy.mimeType })
     const url = URL.createObjectURL(blob)
 
     const a = document.createElement('a')
     a.href = url
-    a.download = this.fileName
+    a.download = this.transfer.name
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
@@ -333,7 +443,7 @@ export class FileReceiver {
     // Revoke after a delay to ensure the browser has started the download
     setTimeout(() => URL.revokeObjectURL(url), 10_000)
 
-    console.log('[RECEIVER] Blob download triggered:', this.fileName)
+    console.log('[RECEIVER] Blob download triggered:', this.transfer.name)
     this.strategy = null
   }
 
@@ -350,9 +460,9 @@ export class FileReceiver {
     if (this.strategy?.type === 'native') {
       this.strategy.writable.abort().catch(() => {})
     }
+    this.transfer = null
     this.strategy = null
     this.pendingChunks = []
     this.transferDone = false
-    this.declined = false
   }
 }

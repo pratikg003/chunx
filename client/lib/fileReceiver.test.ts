@@ -1,17 +1,29 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileReceiver } from './fileReceiver'
+import { encodeFrame } from './frame'
 
-/** A chunk whose every byte is `marker`, so write order is easy to check. */
-const chunk = (marker: number, size = 8) => new Uint8Array(size).fill(marker).buffer
+const ID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+const ID2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+const CHUNK = 8
 
-const fileStart = (totalChunks: number, size = totalChunks * 8) => ({
-  type: 'FILE_START',
+/**
+ * Frame for chunk `index` whose every payload byte is `marker`, so write order
+ * is easy to check. By default chunk i carries marker i + 1.
+ */
+const chunk = (marker: number, { index = marker - 1, size = CHUNK, id = ID } = {}) =>
+  encodeFrame({ transferId: id, chunkIndex: index, payload: new Uint8Array(size).fill(marker) })
+
+const manifest = (chunkCount: number, { size = chunkCount * CHUNK, id = ID } = {}) => ({
+  type: 'MANIFEST',
+  transferId: id,
   name: 'out.bin',
   size,
   mimeType: 'application/x-test',
-  totalChunks,
+  chunkSize: CHUNK,
+  chunkCount,
 })
-const FILE_END = { type: 'FILE_END', name: 'out.bin' }
+const fileEnd = (id = ID) => ({ type: 'FILE_END', transferId: id })
+const FILE_END = fileEnd()
 
 /** Slow fake FileSystemWritableFileStream that tracks concurrency. */
 function slowWritable(delayMs = 10) {
@@ -60,7 +72,7 @@ describe('FileReceiver (native File System Access path)', () => {
     receiver.onReceiveComplete(onComplete)
     receiver.onIncomingFileReceived(() => {})
 
-    await receiver.handleMessage(fileStart(5))
+    await receiver.handleMessage(manifest(5))
     await receiver.acceptFile()
 
     // Fire everything without waiting, as DataChannel onmessage would.
@@ -84,13 +96,13 @@ describe('FileReceiver (native File System Access path)', () => {
     receiver.onIncomingFileReceived(onIncoming)
 
     await Promise.all([
-      receiver.handleMessage(fileStart(3)),
+      receiver.handleMessage(manifest(3)),
       receiver.handleMessage(chunk(1)),
       receiver.handleMessage(chunk(2)),
       receiver.handleMessage(chunk(3)),
       receiver.handleMessage(FILE_END),
     ])
-    expect(onIncoming).toHaveBeenCalledWith({ name: 'out.bin', size: 24, mimeType: 'application/x-test', totalChunks: 3 })
+    expect(onIncoming).toHaveBeenCalledWith({ name: 'out.bin', size: 24, mimeType: 'application/x-test', chunkCount: 3 })
     expect(log).toEqual([])
     expect(onComplete).not.toHaveBeenCalled()
 
@@ -110,7 +122,7 @@ describe('FileReceiver (native File System Access path)', () => {
     receiver.onIncomingFileReceived(() => {})
 
     // User is slow to click Save: three chunks are buffered.
-    await Promise.all([fileStart(6), chunk(1), chunk(2), chunk(3)].map((m) => receiver.handleMessage(m)))
+    await Promise.all([manifest(6), chunk(1), chunk(2), chunk(3)].map((m) => receiver.handleMessage(m)))
 
     // User clicks Save; while the buffer is being flushed, the rest arrives.
     const accepted = receiver.acceptFile()
@@ -144,14 +156,17 @@ describe('FileReceiver (save picker cancelled or failing)', () => {
     const receiver = new FileReceiver()
     const onComplete = vi.fn()
     const onProgress = vi.fn()
+    const onCancelled = vi.fn()
     receiver.onReceiveComplete(onComplete)
     receiver.onIncomingFileReceived(() => {})
+    receiver.onTransferCancelled(onCancelled)
 
-    await receiver.handleMessage(fileStart(3))
+    await receiver.handleMessage(manifest(3))
     await receiver.handleMessage(chunk(1))
     receiver.onReceiveProgress(onProgress)
 
     expect(await receiver.acceptFile()).toBe(false)
+    expect(onCancelled).toHaveBeenCalledWith({ transferId: ID, fileName: 'out.bin', reason: 'declined' })
 
     // Rest of the declined transfer is ignored.
     await Promise.all([receiver.handleMessage(chunk(2)), receiver.handleMessage(chunk(3)), receiver.handleMessage(FILE_END)])
@@ -170,7 +185,7 @@ describe('FileReceiver (save picker cancelled or failing)', () => {
     receiver.onReceiveComplete(onComplete)
     receiver.onIncomingFileReceived(() => {})
 
-    await Promise.all([receiver.handleMessage(fileStart(1)), receiver.handleMessage(chunk(1)), receiver.handleMessage(FILE_END)])
+    await Promise.all([receiver.handleMessage(manifest(1)), receiver.handleMessage(chunk(1)), receiver.handleMessage(FILE_END)])
 
     expect(await receiver.acceptFile()).toBe(false)
     expect(onComplete).not.toHaveBeenCalled()
@@ -184,15 +199,19 @@ describe('FileReceiver (save picker cancelled or failing)', () => {
     receiver.onReceiveComplete(onComplete)
     receiver.onIncomingFileReceived(() => {})
 
-    await receiver.handleMessage(fileStart(1))
+    await receiver.handleMessage(manifest(1))
     expect(await receiver.acceptFile()).toBe(false)
-    await Promise.all([receiver.handleMessage(chunk(9)), receiver.handleMessage(FILE_END)])
+    await Promise.all([receiver.handleMessage(chunk(9, { index: 0 })), receiver.handleMessage(FILE_END)])
 
     const { writable, log } = slowWritable(1)
     installSavePicker(writable)
-    await receiver.handleMessage(fileStart(2))
+    await receiver.handleMessage(manifest(2, { id: ID2 }))
     expect(await receiver.acceptFile()).toBe(true)
-    await Promise.all([receiver.handleMessage(chunk(1)), receiver.handleMessage(chunk(2)), receiver.handleMessage(FILE_END)])
+    await Promise.all([
+      receiver.handleMessage(chunk(1, { id: ID2 })),
+      receiver.handleMessage(chunk(2, { id: ID2 })),
+      receiver.handleMessage(fileEnd(ID2)),
+    ])
 
     expect(log).toEqual(['write:1', 'write:2', 'close'])
     expect(onComplete).toHaveBeenCalledTimes(1)
@@ -206,7 +225,7 @@ describe('FileReceiver (save picker cancelled or failing)', () => {
     receiver.onReceiveComplete(onComplete)
     receiver.onIncomingFileReceived(() => {})
 
-    await Promise.all([receiver.handleMessage(fileStart(1)), receiver.handleMessage(chunk(1)), receiver.handleMessage(FILE_END)])
+    await Promise.all([receiver.handleMessage(manifest(1)), receiver.handleMessage(chunk(1)), receiver.handleMessage(FILE_END)])
 
     expect(await receiver.acceptFile()).toBe(true)
     expect(download.click).toHaveBeenCalledTimes(1)
@@ -231,7 +250,7 @@ describe('FileReceiver (blob fallback)', () => {
     receiver.onReceiveComplete(onComplete)
 
     await Promise.all([
-      receiver.handleMessage(fileStart(3)),
+      receiver.handleMessage(manifest(3)),
       receiver.handleMessage(chunk(1)),
       receiver.handleMessage(chunk(2)),
       receiver.handleMessage(chunk(3)),
@@ -245,5 +264,125 @@ describe('FileReceiver (blob fallback)', () => {
     expect([bytes[0], bytes[8], bytes[16]]).toEqual([1, 2, 3])
     expect(downloadName).toBe('out.bin')
     expect(onComplete).toHaveBeenCalledWith('out.bin')
+  })
+})
+
+describe('FileReceiver (protocol v2 validation)', () => {
+  function setup() {
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:test')
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const receiver = new FileReceiver()
+    const onComplete = vi.fn()
+    const onCancelled = vi.fn()
+    receiver.onReceiveComplete(onComplete)
+    receiver.onTransferCancelled(onCancelled)
+    return { receiver, onComplete, onCancelled, click }
+  }
+
+  const failedWith = { transferId: ID, fileName: 'out.bin', reason: 'failed' }
+
+  it('fails the transfer on a chunk at an unexpected index', async () => {
+    const { receiver, onComplete, onCancelled, click } = setup()
+
+    await receiver.handleMessage(manifest(3))
+    expect(await receiver.handleMessage(chunk(1))).toBe(true)
+    expect(await receiver.handleMessage(chunk(3))).toBe(false) // index 2, expected 1
+    await receiver.handleMessage(chunk(2))
+    await receiver.handleMessage(FILE_END)
+
+    expect(onCancelled).toHaveBeenCalledTimes(1)
+    expect(onCancelled).toHaveBeenCalledWith(failedWith)
+    expect(onComplete).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+  })
+
+  it('fails the transfer on a chunk with the wrong length', async () => {
+    const { receiver, onComplete, onCancelled } = setup()
+
+    await receiver.handleMessage(manifest(2, { size: 12 })) // chunks of 8 and 4 bytes
+    expect(await receiver.handleMessage(chunk(1))).toBe(true)
+    expect(await receiver.handleMessage(chunk(2, { size: 8 }))).toBe(false)
+    await receiver.handleMessage(FILE_END)
+
+    expect(onCancelled).toHaveBeenCalledWith(failedWith)
+    expect(onComplete).not.toHaveBeenCalled()
+  })
+
+  it('fails the transfer when FILE_END arrives before every chunk', async () => {
+    const { receiver, onComplete, onCancelled, click } = setup()
+
+    await Promise.all([manifest(3), chunk(1), chunk(2), FILE_END].map((m) => receiver.handleMessage(m)))
+
+    expect(onCancelled).toHaveBeenCalledWith(failedWith)
+    expect(onComplete).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+  })
+
+  it('drops frames and FILE_END for another transfer without disturbing the current one', async () => {
+    const { receiver, onComplete, onCancelled } = setup()
+    let blob: Blob | undefined
+    vi.mocked(URL.createObjectURL).mockImplementation((b) => { blob = b as Blob; return 'blob:test' })
+
+    const results = await Promise.all([
+      receiver.handleMessage(manifest(2)),
+      receiver.handleMessage(chunk(1)),
+      receiver.handleMessage(chunk(9, { index: 1, id: ID2 })),
+      receiver.handleMessage(fileEnd(ID2)),
+      receiver.handleMessage(chunk(2)),
+      receiver.handleMessage(FILE_END),
+    ])
+
+    expect(results).toEqual([true, true, false, false, true, true])
+    expect(onCancelled).not.toHaveBeenCalled()
+    expect(onComplete).toHaveBeenCalledWith('out.bin')
+    expect(Array.from(new Uint8Array(await blob!.arrayBuffer()))).toEqual([...Array(8).fill(1), ...Array(8).fill(2)])
+  })
+
+  it('drops malformed frames and frames that arrive before any MANIFEST', async () => {
+    const { receiver, onCancelled } = setup()
+
+    expect(await receiver.handleMessage(new ArrayBuffer(5))).toBe(false)
+    expect(await receiver.handleMessage(chunk(1))).toBe(false)
+    const badVersion = chunk(1)
+    new Uint8Array(badVersion)[0] = 1
+    await receiver.handleMessage(manifest(1))
+    expect(await receiver.handleMessage(badVersion)).toBe(false)
+    expect(onCancelled).not.toHaveBeenCalled()
+  })
+
+  it('ignores a malformed MANIFEST and the old FILE_START', async () => {
+    const { receiver } = setup()
+
+    expect(await receiver.handleMessage({ ...manifest(3), chunkCount: 4 })).toBe(false)
+    expect(await receiver.handleMessage({ ...manifest(1), transferId: 'nope' })).toBe(false)
+    expect(await receiver.handleMessage({ ...manifest(1), size: -1 })).toBe(false)
+    expect(await receiver.handleMessage({ type: 'FILE_START', name: 'x', size: 1, totalChunks: 1 })).toBe(false)
+  })
+
+  it('completes a zero-byte file', async () => {
+    const { receiver, onComplete, click } = setup()
+
+    await Promise.all([manifest(0), FILE_END].map((m) => receiver.handleMessage(m)))
+
+    expect(onComplete).toHaveBeenCalledWith('out.bin')
+    expect(click).toHaveBeenCalledTimes(1)
+  })
+
+  it('aborts the native file when a transfer fails after accept', async () => {
+    const { writable } = slowWritable(1)
+    installSavePicker(writable)
+    const { receiver, onCancelled, onComplete } = setup()
+    receiver.onIncomingFileReceived(() => {})
+
+    await receiver.handleMessage(manifest(2))
+    expect(await receiver.acceptFile()).toBe(true)
+    expect(await receiver.handleMessage(chunk(2))).toBe(false) // index 1, expected 0
+
+    expect(writable.abort).toHaveBeenCalled()
+    expect(writable.close).not.toHaveBeenCalled()
+    expect(onCancelled).toHaveBeenCalledWith(failedWith)
+    expect(onComplete).not.toHaveBeenCalled()
   })
 })

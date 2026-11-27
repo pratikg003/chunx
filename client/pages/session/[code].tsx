@@ -5,6 +5,7 @@ import { SIGNALING_URL } from '@/lib/config'
 import { PeerConnection } from '@/lib/peerConnection'
 import { sendFile } from '@/lib/fileSender'
 import { FileReceiver } from '@/lib/fileReceiver'
+import { newTransferId } from '@/lib/frame'
 import { ServerMessage, TransferState } from '@/lib/types'
 import { DropZone } from '@/components/DropZone'
 
@@ -34,6 +35,9 @@ export default function SessionPage() {
     const signalingRef = useRef<SignalingClient | null>(null)
     const peerRef = useRef<PeerConnection | null>(null)
     const receiverRef = useRef(new FileReceiver())
+    // The current or most recent outgoing transfer, so a FILE_CANCEL from the
+    // receiver can abort it (or relabel it if it already finished).
+    const sendRef = useRef<{ transferId: string; fileName: string; controller: AbortController } | null>(null)
 
     const [copied, setCopied] = useState(false)
 
@@ -90,8 +94,26 @@ export default function SessionPage() {
             setPhase('connected')
         })
 
-        // --- Route all DataChannel messages through receiver ---
+        // Receiver gave up on a file (declined or failed): tell the sender.
+        receiver.onTransferCancelled(({ transferId, fileName, reason }) => {
+            peer.sendControl({ type: 'FILE_CANCEL', transferId, reason })
+            if (reason === 'failed') {
+                setTransfer({ phase: 'failed', fileName, direction: 'received', reason })
+                setPhase('connected')
+            }
+        })
+
+        // --- FILE_CANCEL is for our sender; everything else goes to the receiver ---
         peer.onMessage((msg) => {
+            if (!(msg instanceof ArrayBuffer) && msg.type === 'FILE_CANCEL') {
+                const send = sendRef.current
+                if (!send || send.transferId !== msg.transferId) return
+                console.log('[SESSION] Receiver cancelled the transfer:', msg.reason)
+                sendRef.current = null
+                send.controller.abort()
+                setTransfer({ phase: 'failed', fileName: send.fileName, direction: 'sent', reason: msg.reason })
+                return
+            }
             receiver.handleMessage(msg as unknown)
         })
 
@@ -156,6 +178,10 @@ export default function SessionPage() {
             return
         }
 
+        const transferId = newTransferId()
+        const controller = new AbortController()
+        sendRef.current = { transferId, fileName: file.name, controller }
+
         setPhase('busy')
         setTransfer({ phase: 'sending', fileName: file.name, progress: 0 })
 
@@ -163,7 +189,10 @@ export default function SessionPage() {
             await sendFile({
                 dc: dc,
                 file: file,
+                transferId,
+                signal: controller.signal,
                 onProgress: (p) => {
+                    if (controller.signal.aborted) return // don't overwrite the 'failed' state
                     setTransfer({
                         phase: 'sending',
                         fileName: file.name,
@@ -197,7 +226,8 @@ export default function SessionPage() {
         const accepted = await receiverRef.current.acceptFile()
         if (!accepted) {
             // User cancelled the save dialog — file declined, back to idle.
-            setTransfer({ phase: 'idle' })
+            // (If writing failed instead, keep the 'failed' state.)
+            setTransfer(prev => prev.phase === 'failed' ? prev : { phase: 'idle' })
             setPhase('connected')
         }
     }
@@ -362,6 +392,17 @@ export default function SessionPage() {
                                             style={{ width: `${transfer.progress * 100}%` }}
                                         />
                                     </div>
+                                </div>
+                            )}
+
+                            {/* Transfer declined or failed */}
+                            {transfer.phase === 'failed' && (
+                                <div className="mt-8 p-6 bg-red-950/30 border border-red-900/50 rounded-2xl text-center">
+                                    <p className="text-red-400 font-semibold">
+                                        {transfer.reason === 'declined'
+                                            ? `${transfer.fileName} was declined by the receiver`
+                                            : `Transfer of ${transfer.fileName} failed`}
+                                    </p>
                                 </div>
                             )}
 

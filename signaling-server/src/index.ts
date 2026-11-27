@@ -1,7 +1,7 @@
 import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { handleMessage, handleClose } from './relay';
-import { send } from './types';
+import { send } from './send';
 
 
 const PORT = process.env.PORT ?? 8081;
