@@ -46,10 +46,11 @@ Every message is a JSON object with a `type` field.
 - `SESSION_TTL_MS` (default 60 000): a session with no members is deleted after this long. The timer starts at creation and whenever the last member leaves, and a join cancels it.
 - There is no limit on how many sessions one IP address can create; the TTL only bounds how long unused ones live.
 
-Session flow (1:1 client, until mesh connections land in 2.2):
+Session flow (full mesh, `client/lib/peerManager.ts`):
 1. "Create" opens a temporary socket and sends `CREATE_SESSION`. It closes that socket when the code arrives; the empty session waits up to `SESSION_TTL_MS` for its first member.
-2. Both roles then open a fresh socket on `/session/[code]` and send `JOIN_SESSION`.
-3. The initiator connects to the first other member it learns of, from `JOINED.peers` or a later `PEER_JOINED`: it creates the DataChannel and sends `OFFER { to }`. The answerer replies to the first `OFFER` it gets, to its `from`. Later members are ignored, and only a `PEER_LEFT` for the connected peer ends the session.
+2. Every member (creator or joiner) then opens a fresh socket on `/session/[code]` and sends `JOIN_SESSION`. The `?role=` query parameter no longer affects connecting.
+3. The newest member connects to every peer in `JOINED.peers`: one `RTCPeerConnection` and one DataChannel per peer, and `OFFER { to }` to each. Older members wait for that newcomer's `OFFER` (they learn of it from `PEER_JOINED`) and reply `ANSWER` to its `from`. Each pair is started by exactly one side, so offers never cross. ICE candidates that arrive before the offer are kept until it does.
+4. `PEER_LEFT` closes and removes that peer's connection. A connection whose state becomes `failed` or `closed`, or whose DataChannel closes, is dropped without retry and listed as failed until the peer leaves.
 
 ## 2. DataChannel
 
