@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useRouter } from 'next/router'
 import { SignalingClient } from '@/lib/signalingClient'
+import { SIGNALING_URL } from '@/lib/config'
 
 export default function Home() {
   const router = useRouter()
@@ -16,8 +17,7 @@ export default function Home() {
     setIsLoading(true)
     setError('')
 
-    // Using port 8081
-    const signaling = new SignalingClient('ws://localhost:8081')
+    const signaling = new SignalingClient(SIGNALING_URL)
 
     const unsub = signaling.onMessage((msg) => {
       if (msg.type === 'SESSION_CREATED') {

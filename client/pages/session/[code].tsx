@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/router'
 import { SignalingClient } from '@/lib/signalingClient'
+import { SIGNALING_URL } from '@/lib/config'
 import { PeerConnection } from '@/lib/peerConnection'
 import { sendFile } from '@/lib/fileSender'
 import { FileReceiver } from '@/lib/fileReceiver'
@@ -46,7 +47,7 @@ export default function SessionPage() {
     useEffect(() => {
         if (!code || !role) return
 
-        const signaling = new SignalingClient('ws://127.0.0.1:8081')
+        const signaling = new SignalingClient(SIGNALING_URL)
         signalingRef.current = signaling
 
         signaling.send({ type: 'JOIN_SESSION', code: code })
