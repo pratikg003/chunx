@@ -1,4 +1,4 @@
-import { ClientMessage, ServerMessage } from './types'
+import type { ClientMessage, ServerMessage } from './types'
 
 type MessageHandler = (msg: ServerMessage) => void
 
@@ -35,7 +35,7 @@ export class SignalingClient {
     return ws
   }
 
-  send(msg: any) {
+  send(msg: ClientMessage) {
     const data = JSON.stringify(msg);
     if (this.ws.readyState === WebSocket.OPEN) {
       // If ready, send immediately

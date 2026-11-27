@@ -17,6 +17,8 @@ export class PeerConnection {
   private onChannelOpen: (() => void) | null = null
   private iceCandidateQueue: RTCIceCandidateInit[] = []
   private remoteDescSet = false
+  // Signaling peerId of the other side; every OFFER/ANSWER/ICE_CANDIDATE goes `to` it.
+  private remotePeerId: string | null = null
 
   constructor(
     private signaling: SignalingClient,
@@ -28,8 +30,8 @@ export class PeerConnection {
 
   private setupPCEvents() {
     this.pc.onicecandidate = ({ candidate }) => {
-      if (candidate) {
-        this.signaling.send({ type: 'ICE_CANDIDATE', candidate: candidate.toJSON() })
+      if (candidate && this.remotePeerId) {
+        this.signaling.send({ type: 'ICE_CANDIDATE', to: this.remotePeerId, candidate: candidate.toJSON() })
       }
     }
     this.pc.ondatachannel = ({ channel }) => {
@@ -55,21 +57,23 @@ export class PeerConnection {
     }
   }
 
-  async startHandshake() {
+  async startHandshake(to: string) {
     if (this.role !== 'initiator') throw new Error('Only initiator calls startHandshake')
+    this.remotePeerId = to
 
     const dc = this.pc.createDataChannel(DATACHANNEL_LABEL, { ordered: true })
     this.attachDataChannel(dc)
     const offer = await this.pc.createOffer()
     await this.pc.setLocalDescription(offer)
-    this.signaling.send({ type: 'OFFER', sdp: offer })
+    this.signaling.send({ type: 'OFFER', to, sdp: offer })
   }
 
-  async handleOffer(sdp: RTCSessionDescriptionInit) {
+  async handleOffer(sdp: RTCSessionDescriptionInit, from: string) {
+    this.remotePeerId = from
     await this.pc.setRemoteDescription(new RTCSessionDescription(sdp))
     const answer = await this.pc.createAnswer()
     await this.pc.setLocalDescription(answer)
-    this.signaling.send({ type: 'ANSWER', sdp: answer })
+    this.signaling.send({ type: 'ANSWER', to: from, sdp: answer })
     await this.drainCandidateQueue()
   }
 
@@ -95,6 +99,9 @@ export class PeerConnection {
   }
 
   getDataChannel(): RTCDataChannel | null { return this.dc }
+
+  /** The other side's signaling peerId, once the handshake has started. */
+  getRemotePeerId(): string | null { return this.remotePeerId }
 
   /** The underlying connection, e.g. for `connectionCode()` in verification.ts. */
   getRTCPeerConnection(): RTCPeerConnection { return this.pc }

@@ -132,30 +132,42 @@ export default function SessionPage() {
                 })
         })
 
+        // 1:1 only: the initiator connects to the first other member it learns
+        // about and ignores any later ones (mesh connections come in 2.2).
+        const connectTo = (peerId: string) => {
+            if (role !== 'initiator' || peer.getRemotePeerId()) return
+            setPhase('negotiating')
+            peer.startHandshake(peerId).catch(console.error)
+        }
+        const fromRemote = (from: string) => from === peer.getRemotePeerId()
+
         const unsub = signaling.onMessage(async (msg: ServerMessage) => {
             switch (msg.type) {
-                case 'SESSION_JOINED':
+                case 'JOINED':
                     if (role === 'answerer') {
                         setPhase('negotiating')
+                    } else if (msg.peers.length > 0) {
+                        connectTo(msg.peers[0]) // the answerer got here first
                     }
                     break
 
                 case 'PEER_JOINED':
-                    if (role === 'initiator') {
-                        setPhase('negotiating')
-                        peer.startHandshake().catch(console.error)
-                    }
+                    connectTo(msg.peerId)
                     break
                 case 'OFFER':
-                    await peer.handleOffer(msg.sdp)
+                    // The answerer takes the first offer; later ones are ignored.
+                    if (role === 'answerer' && !peer.getRemotePeerId()) {
+                        await peer.handleOffer(msg.sdp, msg.from)
+                    }
                     break
                 case 'ANSWER':
-                    await peer.handleAnswer(msg.sdp)
+                    if (fromRemote(msg.from)) await peer.handleAnswer(msg.sdp)
                     break
                 case 'ICE_CANDIDATE':
-                    await peer.handleIceCandidate(msg.candidate)
+                    if (fromRemote(msg.from)) await peer.handleIceCandidate(msg.candidate)
                     break
-                case 'PEER_DISCONNECTED':
+                case 'PEER_LEFT':
+                    if (!fromRemote(msg.peerId)) break
                     receiver.abort()
                     setPhase('peer_disconnected')
                     peer.close()
