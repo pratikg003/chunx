@@ -39,3 +39,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# local build / lint / typecheck output dumps
+*.log
+*_out*.txt
+*_output*.txt
+clean.txt

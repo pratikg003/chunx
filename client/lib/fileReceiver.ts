@@ -230,7 +230,7 @@ export class FileReceiver {
     if (this.strategy) {
       if (this.strategy.type === 'native') {
         // Write directly to disk. Awaiting is safe here — the native FS
-        // API resolves promptly (unlike StreamSaver's service worker pipe).
+        // API resolves promptly.
         await this.strategy.writable.write(chunk)
       } else {
         // Blob path — accumulate in memory
