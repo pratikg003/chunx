@@ -25,9 +25,12 @@ pnpm build && pnpm start
 pnpm lint                   # eslint (next core-web-vitals + typescript configs)
 npx tsc --noEmit            # typecheck
 pnpm test                   # vitest run (happy-dom env, lib/**/*.test.ts)
+pnpm e2e                    # Playwright 1:1 transfer test; starts its own servers (ports 8091/3100)
+E2E_LARGE=1 pnpm e2e        # also runs the ~100 MB flow-control transfer
+pnpm exec playwright install chromium   # once, before the first e2e run
 ```
 
-Unit tests (Vitest) sit next to the code as `*.test.ts`. Server tests call `sessionManager`/`relay` directly with fake sockets; client tests use a fake `RTCDataChannel` and a stubbed `showSaveFilePicker`. The server's `tsconfig.json` excludes `*.test.ts` from the build. There are no end-to-end tests yet: both the server and the client must be running for any end-to-end flow; test transfers with two browser tabs/windows.
+Unit tests (Vitest) sit next to the code as `*.test.ts`. Server tests call `sessionManager`/`relay` directly with fake sockets; client tests use a fake `RTCDataChannel` and a stubbed `showSaveFilePicker`. The server's `tsconfig.json` excludes `*.test.ts` from the build. The Playwright test (`client/e2e/transfer.spec.ts`) is the regression check for every roadmap subphase: two Chromium contexts create and join a session, and one sends a seeded random file to the other. The receiver is forced onto the blob-download path, and the test compares SHA-256 hashes. The config starts the signaling server with `tsx` and runs `next dev`. Vitest's `include` keeps `e2e/` out of `pnpm test`.
 
 ## Architecture
 

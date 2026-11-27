@@ -25,7 +25,7 @@ There is no separate encryption layer: WebRTC's DTLS already encrypts transfers 
 | ID | Subphase | Depends on | Status |
 |---|---|---|---|
 | 0.1 | [Config and unit-test harness](phase-0-foundations/0.1-config-and-unit-tests.md) | — | done |
-| 0.2 | [E2E smoke test](phase-0-foundations/0.2-e2e-smoke-test.md) | 0.1 | todo |
+| 0.2 | [E2E smoke test](phase-0-foundations/0.2-e2e-smoke-test.md) | 0.1 | done |
 | 0.3 | [Protocol v2 and shared types](phase-0-foundations/0.3-protocol-v2.md) | 0.2 | todo |
 | 1.1 | [Verification code from DTLS fingerprints](phase-1-verification/1.1-verification-code.md) | 0.2 | todo |
 | 2.1 | [Multi-peer signaling server](phase-2-mesh/2.1-multi-peer-signaling.md) | 0.3 | todo |
