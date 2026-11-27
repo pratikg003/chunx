@@ -3,20 +3,14 @@ import { useRouter } from 'next/router'
 import { SignalingClient } from '@/lib/signalingClient'
 import { SIGNALING_URL } from '@/lib/config'
 import { PeerConnection } from '@/lib/peerConnection'
+import { createPeerManager, PeerInfo, PeerManager } from '@/lib/peerManager'
+import { peerName } from '@/lib/peerName'
 import { sendFile } from '@/lib/fileSender'
 import { FileReceiver } from '@/lib/fileReceiver'
 import { newTransferId } from '@/lib/frame'
 import { ServerMessage, TransferState } from '@/lib/types'
-import { connectionCode } from '@/lib/verification'
 import { DropZone } from '@/components/DropZone'
-import { VerificationCode, VerifyStatus } from '@/components/VerificationCode'
-
-type SessionPhase =
-    | 'waiting_for_peer'
-    | 'negotiating'
-    | 'connected'
-    | 'busy'
-    | 'peer_disconnected'
+import { PeerList, VerifyStatus } from '@/components/PeerList'
 
 function formatBytes(bytes: number): string {
     if (bytes === 0) return '0 B'
@@ -26,18 +20,23 @@ function formatBytes(bytes: number): string {
     return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`
 }
 
+const inProgress = (t: TransferState) => t.phase === 'incoming' || t.phase === 'sending' || t.phase === 'receiving'
+
 export default function SessionPage() {
     const router = useRouter()
-    const code = router.query.code as string
-    const role = router.query.role as 'initiator' | 'answerer' | undefined
+    const code = router.query.code as string | undefined
 
-    const [phase, setPhase] = useState<SessionPhase>('waiting_for_peer')
+    const [selfId, setSelfId] = useState<string | null>(null)
+    const [peers, setPeers] = useState<PeerInfo[]>([])
+    // Transfers are still 1:1 (mesh transfers land in 2.6): they go to and
+    // come from the "primary" peer, the first one whose DataChannel opened.
+    const [primaryId, setPrimaryId] = useState<string | null>(null)
     const [transfer, setTransfer] = useState<TransferState>({ phase: 'idle' })
-    const [verifyWords, setVerifyWords] = useState<string[] | null | 'unavailable'>(null)
-    const [verifyStatus, setVerifyStatus] = useState<VerifyStatus>('unverified')
+    const [verify, setVerify] = useState<Record<string, VerifyStatus>>({})
 
     const signalingRef = useRef<SignalingClient | null>(null)
-    const peerRef = useRef<PeerConnection | null>(null)
+    const managerRef = useRef<PeerManager<PeerConnection> | null>(null)
+    const primaryRef = useRef<string | null>(null)
     const receiverRef = useRef(new FileReceiver())
     // The current or most recent outgoing transfer, so a FILE_CANCEL from the
     // receiver can abort it (or relabel it if it already finished).
@@ -53,26 +52,27 @@ export default function SessionPage() {
     }
 
     useEffect(() => {
-        if (!code || !role) return
+        if (!code) return
 
         const signaling = new SignalingClient(SIGNALING_URL)
         signalingRef.current = signaling
-
-        signaling.send({ type: 'JOIN_SESSION', code: code })
-
-        const peer = new PeerConnection(signaling, role)
-        peerRef.current = peer
-
+        const manager = createPeerManager(signaling)
+        managerRef.current = manager
         const receiver = receiverRef.current
 
-        // --- NEW: Incoming file prompt (native FS path only) ---
+        const setPrimary = (peerId: string | null) => {
+            primaryRef.current = peerId
+            setPrimaryId(peerId)
+        }
+        const primaryLink = () => (primaryRef.current ? manager.getLink(primaryRef.current) : undefined)
+
+        // --- Incoming file prompt (native FS path only) ---
         receiver.onIncomingFileReceived((meta) => {
             setTransfer({
                 phase: 'incoming',
                 fileName: meta.name,
                 size: meta.size,
             })
-            setPhase('busy')
         })
 
         receiver.onReceiveProgress((p) => {
@@ -86,7 +86,6 @@ export default function SessionPage() {
                     progress: p.percent / 100,
                 }
             })
-            setPhase('busy')
         })
 
         receiver.onReceiveComplete((fileName) => {
@@ -95,83 +94,57 @@ export default function SessionPage() {
                 fileName,
                 direction: 'received'
             })
-            setPhase('connected')
         })
 
         // Receiver gave up on a file (declined or failed): tell the sender.
         receiver.onTransferCancelled(({ transferId, fileName, reason }) => {
-            peer.sendControl({ type: 'FILE_CANCEL', transferId, reason })
+            primaryLink()?.sendControl({ type: 'FILE_CANCEL', transferId, reason })
             if (reason === 'failed') {
                 setTransfer({ phase: 'failed', fileName, direction: 'received', reason })
-                setPhase('connected')
             }
         })
 
-        // --- FILE_CANCEL is for our sender; everything else goes to the receiver ---
-        peer.onMessage((msg) => {
-            if (!(msg instanceof ArrayBuffer) && msg.type === 'FILE_CANCEL') {
-                const send = sendRef.current
-                if (!send || send.transferId !== msg.transferId) return
-                console.log('[SESSION] Receiver cancelled the transfer:', msg.reason)
-                sendRef.current = null
-                send.controller.abort()
-                setTransfer({ phase: 'failed', fileName: send.fileName, direction: 'sent', reason: msg.reason })
-                return
-            }
-            receiver.handleMessage(msg as unknown)
+        manager.onChange((list) => {
+            setPeers(list)
+            setSelfId(manager.getSelfId())
         })
 
-        peer.onOpen(() => {
-            setPhase('connected')
-            // DTLS is up once the channel opens, so both descriptions are final.
-            connectionCode(peer.getRTCPeerConnection())
-                .then(setVerifyWords)
-                .catch((err) => {
-                    console.error('[SESSION] Could not compute verification code:', err)
-                    setVerifyWords('unavailable')
-                })
+        manager.onPeerConnected((peerId, link) => {
+            // FILE_CANCEL is for our sender; everything else goes to the receiver.
+            link.onMessage((msg) => {
+                if (peerId !== primaryRef.current) return
+                if (!(msg instanceof ArrayBuffer) && msg.type === 'FILE_CANCEL') {
+                    const send = sendRef.current
+                    if (!send || send.transferId !== msg.transferId) return
+                    console.log('[SESSION] Receiver cancelled the transfer:', msg.reason)
+                    sendRef.current = null
+                    send.controller.abort()
+                    setTransfer({ phase: 'failed', fileName: send.fileName, direction: 'sent', reason: msg.reason })
+                    return
+                }
+                receiver.handleMessage(msg as unknown)
+            })
+            if (!primaryRef.current) setPrimary(peerId)
         })
 
-        // 1:1 only: the initiator connects to the first other member it learns
-        // about and ignores any later ones (mesh connections come in 2.2).
-        const connectTo = (peerId: string) => {
-            if (role !== 'initiator' || peer.getRemotePeerId()) return
-            setPhase('negotiating')
-            peer.startHandshake(peerId).catch(console.error)
-        }
-        const fromRemote = (from: string) => from === peer.getRemotePeerId()
+        manager.onPeerLeft((peerId) => {
+            if (peerId !== primaryRef.current) return
+            // Whatever was in flight with the primary peer is lost.
+            receiver.abort()
+            const send = sendRef.current
+            sendRef.current = null
+            send?.controller.abort()
+            setTransfer(prev => {
+                if (!inProgress(prev)) return prev
+                const direction = prev.phase === 'sending' ? 'sent' : 'received'
+                return { phase: 'failed', fileName: prev.fileName, direction, reason: 'failed' }
+            })
+            const next = manager.getPeers().find(p => p.state === 'connected' && p.peerId !== peerId)
+            setPrimary(next?.peerId ?? null)
+        })
 
-        const unsub = signaling.onMessage(async (msg: ServerMessage) => {
+        const unsub = signaling.onMessage((msg: ServerMessage) => {
             switch (msg.type) {
-                case 'JOINED':
-                    if (role === 'answerer') {
-                        setPhase('negotiating')
-                    } else if (msg.peers.length > 0) {
-                        connectTo(msg.peers[0]) // the answerer got here first
-                    }
-                    break
-
-                case 'PEER_JOINED':
-                    connectTo(msg.peerId)
-                    break
-                case 'OFFER':
-                    // The answerer takes the first offer; later ones are ignored.
-                    if (role === 'answerer' && !peer.getRemotePeerId()) {
-                        await peer.handleOffer(msg.sdp, msg.from)
-                    }
-                    break
-                case 'ANSWER':
-                    if (fromRemote(msg.from)) await peer.handleAnswer(msg.sdp)
-                    break
-                case 'ICE_CANDIDATE':
-                    if (fromRemote(msg.from)) await peer.handleIceCandidate(msg.candidate)
-                    break
-                case 'PEER_LEFT':
-                    if (!fromRemote(msg.peerId)) break
-                    receiver.abort()
-                    setPhase('peer_disconnected')
-                    peer.close()
-                    break
                 case 'SESSION_NOT_FOUND':
                     alert('Code not found!')
                     router.push('/')
@@ -183,19 +156,23 @@ export default function SessionPage() {
             }
         })
 
+        // Every member joins the same way; the PeerManager connects to the others.
+        signaling.send({ type: 'JOIN_SESSION', code: code })
+
         return () => {
             unsub()
-            peer.close()
+            manager.destroy()
             signaling.close()
         }
-    }, [code, role])
+    }, [code])
 
     // -------------------------------------------------------------------------
     // Handlers
     // -------------------------------------------------------------------------
 
     async function handleFileSelected(file: File) {
-        const dc = peerRef.current?.getDataChannel()
+        const primary = primaryRef.current
+        const dc = primary ? managerRef.current?.getLink(primary)?.getDataChannel() : null
         if (!dc || dc.readyState !== 'open') {
             console.error('DataChannel not ready')
             return
@@ -205,7 +182,6 @@ export default function SessionPage() {
         const controller = new AbortController()
         sendRef.current = { transferId, fileName: file.name, controller }
 
-        setPhase('busy')
         setTransfer({ phase: 'sending', fileName: file.name, progress: 0 })
 
         try {
@@ -234,9 +210,8 @@ export default function SessionPage() {
                 console.log('Transfer cancelled')
             } else {
                 console.error('Send failed:', err)
+                setTransfer({ phase: 'failed', fileName: file.name, direction: 'sent', reason: 'failed' })
             }
-        } finally {
-            setPhase('connected')
         }
     }
 
@@ -251,19 +226,22 @@ export default function SessionPage() {
             // User cancelled the save dialog — file declined, back to idle.
             // (If writing failed instead, keep the 'failed' state.)
             setTransfer(prev => prev.phase === 'failed' ? prev : { phase: 'idle' })
-            setPhase('connected')
         }
     }
 
     function leaveSession() {
         try {
-            receiverRef.current.abort()   // stop file transfer if ongoing
-            peerRef.current?.close()      // closes data channel + RTCPeerConnection
-            signalingRef.current?.close() // triggers ws.onclose on server
+            receiverRef.current.abort()     // stop file transfer if ongoing
+            managerRef.current?.destroy()   // closes every DataChannel + RTCPeerConnection
+            signalingRef.current?.close()   // triggers ws.onclose on server
         } catch (e) {
             console.warn('Cleanup error:', e)
         }
     }
+
+    const view = primaryId ? 'connected' : peers.some(p => p.state === 'connecting') ? 'negotiating' : 'waiting'
+    const busy = inProgress(transfer)
+    const anyMismatch = Object.values(verify).includes('mismatched')
 
     // -------------------------------------------------------------------------
     // Render
@@ -306,21 +284,21 @@ export default function SessionPage() {
                             <p className="text-green-400 text-sm mt-1">Copied!</p>
                         )}
 
-                        {phase === 'waiting_for_peer' && (
+                        {view === 'waiting' && (
                             <p className="text-neutral-400 font-medium">
-                                Share this code with the other person
+                                Share this code with the people you want to send to
                             </p>
                         )}
                     </div>
 
                     {/* Waiting State */}
-                    {phase === 'waiting_for_peer' && (
-                        <div className="p-10 bg-primary/10 border border-primary/20 rounded-2xl text-center">
+                    {view === 'waiting' && (
+                        <div className="mb-8 p-10 bg-primary/10 border border-primary/20 rounded-2xl text-center">
                             <p className="text-5xl font-extrabold tracking-[0.25em] text-primary mb-4 drop-shadow-[0_0_15px_rgba(37,99,235,0.4)]">
                                 {code?.toUpperCase()}
                             </p>
                             <p className="text-neutral-400 font-medium">
-                                Waiting for the other person to join...
+                                Waiting for others to join...
                             </p>
                             {/* Simple pulse dot */}
                             <div className="mt-8 flex justify-center">
@@ -333,57 +311,48 @@ export default function SessionPage() {
                     )}
 
                     {/* Negotiating / Connecting State */}
-                    {phase === 'negotiating' && (
-                        <div className="p-10 text-center text-neutral-400">
+                    {view === 'negotiating' && (
+                        <div className="mb-8 p-10 text-center text-neutral-400">
                             <div className="w-12 h-12 border border-t-primary rounded-full mx-auto mb-6 animate-spin" />
-                            <p className="text-lg font-medium">Connecting to peer...</p>
-                            <p className="text-sm mt-2">Establishing secure P2P connection</p>
+                            <p className="text-lg font-medium">Connecting to peers...</p>
+                            <p className="text-sm mt-2">Establishing secure P2P connections</p>
                         </div>
                     )}
 
-                    {/* Disconnected State */}
-                    {phase === 'peer_disconnected' && (
-                        <div className="p-8 bg-red-950/30 border border-red-900/50 rounded-2xl text-center">
-                            <div className="w-16 h-16 bg-red-500/20 rounded-full flex items-center justify-center mx-auto mb-4">
-                                <svg className="w-8 h-8 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                                </svg>
-                            </div>
-                            <p className="text-red-400 font-semibold text-lg mb-6">
-                                The other person disconnected
+                    {view === 'connected' && (
+                        <div className="mb-8 p-4 bg-green-500/10 border border-green-500/20 rounded-xl flex items-center justify-center space-x-2">
+                            <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
+                            <p className="text-green-400 text-sm font-medium">
+                                Securely connected via WebRTC
                             </p>
-                            <button
-                                onClick={() => router.push('/')}
-                                className="px-6 py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl font-medium transition-colors"
-                            >
-                                Go Home
-                            </button>
                         </div>
+                    )}
+
+                    {peers.length > 0 && (
+                        <PeerList
+                            selfId={selfId}
+                            peers={peers}
+                            verify={verify}
+                            onVerifyChange={(peerId, status) => setVerify(prev => ({ ...prev, [peerId]: status }))}
+                            onDisconnect={() => {
+                                leaveSession()
+                                router.push('/')
+                            }}
+                        />
                     )}
 
                     {/* Connected & Transferring */}
-                    {(phase === 'connected' || phase === 'busy') && (
+                    {view === 'connected' && primaryId && (
                         <>
-                            <div className="mb-8 p-4 bg-green-500/10 border border-green-500/20 rounded-xl flex items-center justify-center space-x-2">
-                                <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-                                <p className="text-green-400 text-sm font-medium">
-                                    Securely connected via WebRTC
+                            {peers.length > 1 && (
+                                <p className="mb-3 text-sm text-neutral-400">
+                                    Files go to <span className="text-white font-medium">{peerName(primaryId)}</span> for now; sending to the whole group comes later.
                                 </p>
-                            </div>
-
-                            <VerificationCode
-                                words={verifyWords}
-                                status={verifyStatus}
-                                onStatusChange={setVerifyStatus}
-                                onDisconnect={() => {
-                                    leaveSession()
-                                    router.push('/')
-                                }}
-                            />
+                            )}
 
                             <DropZone
                                 onFileSelected={handleFileSelected}
-                                disabled={phase === 'busy' || verifyStatus === 'mismatched'}
+                                disabled={busy || anyMismatch}
                             />
 
                             {/* Incoming file accept prompt */}

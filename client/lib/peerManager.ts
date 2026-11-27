@@ -1,0 +1,256 @@
+import { PeerConnection, type PeerRole, type PeerSignal } from './peerConnection'
+import type { ClientMessage, ServerMessage } from './types'
+import { connectionCode } from './verification'
+
+/**
+ * Mesh connection manager (roadmap 2.2): one WebRTC connection to every other
+ * member of the session.
+ *
+ * Who connects: the newest member starts a connection to each member already
+ * there (`JOINED.peers`); older members wait for the newcomer's `OFFER`. Each
+ * pair is therefore started by exactly one side, so offers never cross.
+ *
+ * A connection whose state becomes `failed` or `closed`, or whose DataChannel
+ * closes, is dropped and stays in the list as `failed` until the peer leaves
+ * the signaling session. There is no retry yet (roadmap 2.7). A transient
+ * `disconnected` state is ignored, since ICE often recovers from it.
+ *
+ * No React here: signaling, the connection factory and the verification code
+ * are injectable, so the manager can be tested with fakes.
+ */
+
+export type PeerLinkState = 'connecting' | 'connected' | 'failed'
+
+/** What the UI shows for one peer. */
+export interface PeerInfo {
+  peerId: string
+  state: PeerLinkState
+  /** Verification code words; `null` until computed, `'unavailable'` if it couldn't be. */
+  code: string[] | null | 'unavailable'
+}
+
+export type PeerLeftReason = 'left' | 'failed'
+
+/** The parts of `SignalingClient` the manager uses. */
+export interface SignalingLike {
+  send(msg: ClientMessage): void
+  onMessage(handler: (msg: ServerMessage) => void): () => void
+}
+
+/** The parts of `PeerConnection` the manager uses. */
+export interface PeerLink {
+  startHandshake(): Promise<void>
+  handleOffer(sdp: RTCSessionDescriptionInit): Promise<void>
+  handleAnswer(sdp: RTCSessionDescriptionInit): Promise<void>
+  handleIceCandidate(candidate: RTCIceCandidateInit): Promise<void>
+  onOpen(cb: () => void): void
+  onClose(cb: () => void): void
+  onConnectionStateChange(cb: (state: RTCPeerConnectionState) => void): void
+  close(): void
+}
+
+export interface PeerManagerOptions<L extends PeerLink> {
+  signaling: SignalingLike
+  createPeer: (peerId: string, role: PeerRole, sendSignal: (msg: PeerSignal) => void) => L
+  /** Verification code for an open link (see verification.ts). */
+  computeCode: (link: L) => Promise<string[]>
+}
+
+interface Entry<L> {
+  info: PeerInfo
+  /** `null` while waiting for a newer peer's offer. */
+  link: L | null
+  /** ICE candidates that arrived before that offer. */
+  earlyIce: RTCIceCandidateInit[]
+}
+
+type Listener<A extends unknown[]> = (...args: A) => void
+
+export class PeerManager<L extends PeerLink = PeerConnection> {
+  private entries = new Map<string, Entry<L>>()
+  private selfId: string | null = null
+  private unsubscribe: () => void
+  private destroyed = false
+
+  private connectedListeners = new Set<Listener<[string, L]>>()
+  private leftListeners = new Set<Listener<[string, PeerLeftReason]>>()
+  private changeListeners = new Set<Listener<[PeerInfo[]]>>()
+
+  constructor(private opts: PeerManagerOptions<L>) {
+    this.unsubscribe = opts.signaling.onMessage((msg) => this.handleSignal(msg))
+  }
+
+  /** This client's peerId, once `JOINED` has arrived. */
+  getSelfId(): string | null { return this.selfId }
+
+  /** Every known peer, in the order this client learned about them. */
+  getPeers(): PeerInfo[] {
+    return [...this.entries.values()].map((e) => ({ ...e.info }))
+  }
+
+  /** The connection to `peerId`, if there is a live one. */
+  getLink(peerId: string): L | undefined {
+    const entry = this.entries.get(peerId)
+    return entry?.link && entry.info.state !== 'failed' ? entry.link : undefined
+  }
+
+  /** A peer's DataChannel opened. */
+  onPeerConnected(cb: Listener<[string, L]>) { return this.listen(this.connectedListeners, cb) }
+  /** A peer left the session, or its connection failed. Fired at most once per peer. */
+  onPeerLeft(cb: Listener<[string, PeerLeftReason]>) { return this.listen(this.leftListeners, cb) }
+  /** The peer list changed. */
+  onChange(cb: Listener<[PeerInfo[]]>) { return this.listen(this.changeListeners, cb) }
+
+  /** Stop listening to signaling and close every connection. */
+  destroy() {
+    if (this.destroyed) return
+    this.destroyed = true
+    this.unsubscribe()
+    for (const entry of this.entries.values()) entry.link?.close()
+    this.entries.clear()
+    this.connectedListeners.clear()
+    this.leftListeners.clear()
+    this.changeListeners.clear()
+  }
+
+  // ---------------------------------------------------------------------------
+
+  private handleSignal(msg: ServerMessage) {
+    if (this.destroyed) return
+    switch (msg.type) {
+      case 'JOINED':
+        if (this.selfId) return // a second JOINED would be a server bug
+        this.selfId = msg.peerId
+        // We're the newest member: connect to everyone already here.
+        for (const peerId of msg.peers) {
+          if (peerId === this.selfId || this.entries.has(peerId)) continue
+          const link = this.addPeer(peerId, 'initiator')
+          link.startHandshake().catch((err) => this.fail(peerId, link, err))
+        }
+        this.emitChange()
+        break
+
+      case 'PEER_JOINED':
+        // A newer member: it will send us an offer.
+        if (msg.peerId === this.selfId || this.entries.has(msg.peerId)) return
+        this.entries.set(msg.peerId, { info: { peerId: msg.peerId, state: 'connecting', code: null }, link: null, earlyIce: [] })
+        this.emitChange()
+        break
+
+      case 'OFFER': {
+        const entry = this.entries.get(msg.from)
+        if (msg.from === this.selfId || entry?.link || entry?.info.state === 'failed') return
+        const link = this.addPeer(msg.from, 'answerer')
+        this.emitChange()
+        link.handleOffer(msg.sdp).catch((err) => this.fail(msg.from, link, err))
+        // PeerConnection queues these until the offer is applied.
+        for (const candidate of entry?.earlyIce ?? []) this.addIce(msg.from, link, candidate)
+        break
+      }
+
+      case 'ANSWER': {
+        const link = this.getLink(msg.from)
+        link?.handleAnswer(msg.sdp).catch((err) => this.fail(msg.from, link, err))
+        break
+      }
+
+      case 'ICE_CANDIDATE': {
+        const entry = this.entries.get(msg.from)
+        if (!entry || entry.info.state === 'failed') return
+        if (entry.link) this.addIce(msg.from, entry.link, msg.candidate)
+        else entry.earlyIce.push(msg.candidate)
+        break
+      }
+
+      case 'PEER_LEFT': {
+        const entry = this.entries.get(msg.peerId)
+        if (!entry) return
+        this.entries.delete(msg.peerId)
+        entry.link?.close()
+        if (entry.info.state !== 'failed') this.emitLeft(msg.peerId, 'left')
+        this.emitChange()
+        break
+      }
+    }
+  }
+
+  private addPeer(peerId: string, role: PeerRole): L {
+    const link = this.opts.createPeer(peerId, role, (signal) =>
+      this.opts.signaling.send({ ...signal, to: peerId })
+    )
+    this.entries.set(peerId, { info: { peerId, state: 'connecting', code: null }, link, earlyIce: [] })
+
+    link.onOpen(() => this.handleOpen(peerId, link))
+    link.onClose(() => this.fail(peerId, link, 'DataChannel closed'))
+    link.onConnectionStateChange((state) => {
+      if (state === 'failed' || state === 'closed') this.fail(peerId, link, `connection ${state}`)
+    })
+    return link
+  }
+
+  private handleOpen(peerId: string, link: L) {
+    const entry = this.current(peerId, link)
+    if (!entry || entry.info.state !== 'connecting') return
+    entry.info.state = 'connected'
+    this.emitChange()
+    for (const cb of this.connectedListeners) cb(peerId, link)
+
+    // DTLS is up once the channel opens, so both descriptions are final.
+    this.opts.computeCode(link)
+      .then((words) => words, (err) => {
+        console.error('[PEERS] Could not compute verification code:', err)
+        return 'unavailable' as const
+      })
+      .then((code) => {
+        const e = this.current(peerId, link)
+        if (!e) return
+        e.info.code = code
+        this.emitChange()
+      })
+  }
+
+  private addIce(peerId: string, link: L, candidate: RTCIceCandidateInit) {
+    link.handleIceCandidate(candidate).catch((err) => console.warn(`[PEERS] Bad ICE candidate from ${peerId}:`, err))
+  }
+
+  /** Drop a connection that failed; the peer stays listed until it leaves. */
+  private fail(peerId: string, link: L, reason: unknown) {
+    const entry = this.current(peerId, link)
+    if (!entry || entry.info.state === 'failed') return
+    console.warn(`[PEERS] Connection to ${peerId} dropped:`, reason)
+    entry.info.state = 'failed'
+    link.close()
+    this.emitLeft(peerId, 'failed')
+    this.emitChange()
+  }
+
+  /** The entry for `peerId`, if `link` is still its connection. */
+  private current(peerId: string, link: L): Entry<L> | undefined {
+    if (this.destroyed) return undefined
+    const entry = this.entries.get(peerId)
+    return entry?.link === link ? entry : undefined
+  }
+
+  private listen<A extends unknown[]>(set: Set<Listener<A>>, cb: Listener<A>) {
+    set.add(cb)
+    return () => { set.delete(cb) }
+  }
+
+  private emitLeft(peerId: string, reason: PeerLeftReason) {
+    for (const cb of this.leftListeners) cb(peerId, reason)
+  }
+
+  private emitChange() {
+    const peers = this.getPeers()
+    for (const cb of this.changeListeners) cb(peers)
+  }
+}
+
+/** A `PeerManager` over real WebRTC connections. */
+export function createPeerManager(signaling: SignalingLike): PeerManager<PeerConnection> {
+  return new PeerManager<PeerConnection>({
+    signaling,
+    createPeer: (peerId, role, sendSignal) => new PeerConnection(peerId, sendSignal, role),
+    computeCode: (link) => connectionCode(link.getRTCPeerConnection()),
+  })
+}

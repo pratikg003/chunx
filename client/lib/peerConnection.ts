@@ -1,4 +1,3 @@
-import { SignalingClient } from './signalingClient'
 import { DataChannelControlMessage } from './types'
 
 const ICE_SERVERS: RTCIceServer[] = [
@@ -10,19 +9,34 @@ const DATACHANNEL_LABEL = 'chunx-transfer'
 
 export type DCMessageHandler = (msg: DataChannelControlMessage | ArrayBuffer) => void
 
+/** A signaling message for the remote peer; the caller adds the `to` field. */
+export type PeerSignal =
+  | { type: 'OFFER'; sdp: RTCSessionDescriptionInit }
+  | { type: 'ANSWER'; sdp: RTCSessionDescriptionInit }
+  | { type: 'ICE_CANDIDATE'; candidate: RTCIceCandidateInit }
+
+export type PeerRole = 'initiator' | 'answerer'
+
+/** One WebRTC connection, with one DataChannel, to one remote peer. */
 export class PeerConnection {
   private pc: RTCPeerConnection
   private dc: RTCDataChannel | null = null
   private onDataChannelMessage: DCMessageHandler | null = null
   private onChannelOpen: (() => void) | null = null
+  private onChannelClose: (() => void) | null = null
+  private onStateChange: ((state: RTCPeerConnectionState) => void) | null = null
   private iceCandidateQueue: RTCIceCandidateInit[] = []
   private remoteDescSet = false
-  // Signaling peerId of the other side; every OFFER/ANSWER/ICE_CANDIDATE goes `to` it.
-  private remotePeerId: string | null = null
+  private closed = false
 
+  /**
+   * @param remotePeerId the other side's signaling peerId
+   * @param sendSignal delivers OFFER / ANSWER / ICE_CANDIDATE to that peer
+   */
   constructor(
-    private signaling: SignalingClient,
-    private role: 'initiator' | 'answerer'
+    readonly remotePeerId: string,
+    private sendSignal: (msg: PeerSignal) => void,
+    private role: PeerRole
   ) {
     this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS })
     this.setupPCEvents()
@@ -30,14 +44,15 @@ export class PeerConnection {
 
   private setupPCEvents() {
     this.pc.onicecandidate = ({ candidate }) => {
-      if (candidate && this.remotePeerId) {
-        this.signaling.send({ type: 'ICE_CANDIDATE', to: this.remotePeerId, candidate: candidate.toJSON() })
-      }
+      if (candidate) this.sendSignal({ type: 'ICE_CANDIDATE', candidate: candidate.toJSON() })
     }
     this.pc.ondatachannel = ({ channel }) => {
       if (this.role === 'answerer') {
         this.attachDataChannel(channel)
       }
+    }
+    this.pc.onconnectionstatechange = () => {
+      if (!this.closed) this.onStateChange?.(this.pc.connectionState)
     }
   }
 
@@ -46,6 +61,9 @@ export class PeerConnection {
     dc.binaryType = 'arraybuffer' // Crucial for large file performance
     dc.onopen = () => {
       this.onChannelOpen?.()
+    }
+    dc.onclose = () => {
+      if (!this.closed) this.onChannelClose?.()
     }
     dc.onmessage = (event) => {
       if (!this.onDataChannelMessage) return
@@ -57,23 +75,21 @@ export class PeerConnection {
     }
   }
 
-  async startHandshake(to: string) {
+  /** Initiator only: create the DataChannel and send the offer. */
+  async startHandshake() {
     if (this.role !== 'initiator') throw new Error('Only initiator calls startHandshake')
-    this.remotePeerId = to
-
     const dc = this.pc.createDataChannel(DATACHANNEL_LABEL, { ordered: true })
     this.attachDataChannel(dc)
     const offer = await this.pc.createOffer()
     await this.pc.setLocalDescription(offer)
-    this.signaling.send({ type: 'OFFER', to, sdp: offer })
+    this.sendSignal({ type: 'OFFER', sdp: offer })
   }
 
-  async handleOffer(sdp: RTCSessionDescriptionInit, from: string) {
-    this.remotePeerId = from
+  async handleOffer(sdp: RTCSessionDescriptionInit) {
     await this.pc.setRemoteDescription(new RTCSessionDescription(sdp))
     const answer = await this.pc.createAnswer()
     await this.pc.setLocalDescription(answer)
-    this.signaling.send({ type: 'ANSWER', to: from, sdp: answer })
+    this.sendSignal({ type: 'ANSWER', sdp: answer })
     await this.drainCandidateQueue()
   }
 
@@ -100,9 +116,6 @@ export class PeerConnection {
 
   getDataChannel(): RTCDataChannel | null { return this.dc }
 
-  /** The other side's signaling peerId, once the handshake has started. */
-  getRemotePeerId(): string | null { return this.remotePeerId }
-
   /** The underlying connection, e.g. for `connectionCode()` in verification.ts. */
   getRTCPeerConnection(): RTCPeerConnection { return this.pc }
 
@@ -115,8 +128,15 @@ export class PeerConnection {
     this.onChannelOpen = cb
     if (this.dc?.readyState === 'open') cb()
   }
+  /** The DataChannel closed without `close()` being called here. */
+  onClose(cb: () => void) { this.onChannelClose = cb }
+  /** `RTCPeerConnection.connectionState` changes; not reported after `close()`. */
+  onConnectionStateChange(cb: (state: RTCPeerConnectionState) => void) { this.onStateChange = cb }
   onMessage(cb: DCMessageHandler) { this.onDataChannelMessage = cb }
+
   close() {
+    if (this.closed) return
+    this.closed = true
     this.dc?.close()
     this.pc.close()
   }
