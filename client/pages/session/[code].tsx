@@ -7,7 +7,9 @@ import { sendFile } from '@/lib/fileSender'
 import { FileReceiver } from '@/lib/fileReceiver'
 import { newTransferId } from '@/lib/frame'
 import { ServerMessage, TransferState } from '@/lib/types'
+import { connectionCode } from '@/lib/verification'
 import { DropZone } from '@/components/DropZone'
+import { VerificationCode, VerifyStatus } from '@/components/VerificationCode'
 
 type SessionPhase =
     | 'waiting_for_peer'
@@ -31,6 +33,8 @@ export default function SessionPage() {
 
     const [phase, setPhase] = useState<SessionPhase>('waiting_for_peer')
     const [transfer, setTransfer] = useState<TransferState>({ phase: 'idle' })
+    const [verifyWords, setVerifyWords] = useState<string[] | null | 'unavailable'>(null)
+    const [verifyStatus, setVerifyStatus] = useState<VerifyStatus>('unverified')
 
     const signalingRef = useRef<SignalingClient | null>(null)
     const peerRef = useRef<PeerConnection | null>(null)
@@ -119,6 +123,13 @@ export default function SessionPage() {
 
         peer.onOpen(() => {
             setPhase('connected')
+            // DTLS is up once the channel opens, so both descriptions are final.
+            connectionCode(peer.getRTCPeerConnection())
+                .then(setVerifyWords)
+                .catch((err) => {
+                    console.error('[SESSION] Could not compute verification code:', err)
+                    setVerifyWords('unavailable')
+                })
         })
 
         const unsub = signaling.onMessage(async (msg: ServerMessage) => {
@@ -348,9 +359,19 @@ export default function SessionPage() {
                                 </p>
                             </div>
 
+                            <VerificationCode
+                                words={verifyWords}
+                                status={verifyStatus}
+                                onStatusChange={setVerifyStatus}
+                                onDisconnect={() => {
+                                    leaveSession()
+                                    router.push('/')
+                                }}
+                            />
+
                             <DropZone
                                 onFileSelected={handleFileSelected}
-                                disabled={phase === 'busy'}
+                                disabled={phase === 'busy' || verifyStatus === 'mismatched'}
                             />
 
                             {/* Incoming file accept prompt */}

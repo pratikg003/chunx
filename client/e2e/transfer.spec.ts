@@ -69,6 +69,15 @@ async function transfer(browser: Browser, size: number, testInfo: TestInfo) {
         await expect(sender.getByText('Securely connected via WebRTC')).toBeVisible()
         await expect(receiver.getByText('Securely connected via WebRTC')).toBeVisible()
 
+        // Both sides derive the same verification code from the DTLS fingerprints.
+        const senderCode = sender.getByTestId('verification-code')
+        const receiverCode = receiver.getByTestId('verification-code')
+        await expect(senderCode).toHaveText(/^[a-z]+( [a-z]+){3}$/)
+        await expect(receiverCode).toHaveText(/^[a-z]+( [a-z]+){3}$/)
+        expect(await senderCode.textContent()).toBe(await receiverCode.textContent())
+        await sender.getByRole('button', { name: 'Codes match' }).click()
+        await expect(sender.getByText('Verified: codes match')).toBeVisible()
+
         const downloadPromise = receiver.waitForEvent('download')
         await sender.locator('input[type=file]').setInputFiles(payloadPath)
 
