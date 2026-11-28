@@ -30,7 +30,7 @@ There is no separate encryption layer: WebRTC's DTLS already encrypts transfers 
 | 1.1 | [Verification code from DTLS fingerprints](phase-1-verification/1.1-verification-code.md) | 0.2 | done |
 | 2.1 | [Multi-peer signaling server](phase-2-mesh/2.1-multi-peer-signaling.md) | 0.3 | done |
 | 2.2 | [Mesh connection manager](phase-2-mesh/2.2-mesh-connections.md) | 1.1, 2.1 | done |
-| 2.3 | [Chunk store](phase-2-mesh/2.3-chunk-store.md) | 0.3 | todo |
+| 2.3 | [Chunk store](phase-2-mesh/2.3-chunk-store.md) | 0.3 | done |
 | 2.4 | [Swarm wire protocol and peer state](phase-2-mesh/2.4-swarm-protocol.md) | 0.3 | todo |
 | 2.5 | [Scheduler and peer selection](phase-2-mesh/2.5-scheduler.md) | 2.4 | todo |
 | 2.6 | [Broadcast integration](phase-2-mesh/2.6-broadcast-integration.md) | 2.2, 2.3, 2.5 | todo |
