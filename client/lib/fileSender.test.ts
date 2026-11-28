@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { CHUNK_SIZE, sendFile } from './fileSender'
+import { sendFile } from './fileSender'
 import { decodeFrame, HEADER_SIZE } from './frame'
+import { CHUNK_SIZE } from './transferConstants'
 import type { SendProgress } from './types'
 
 const PAUSE_THRESHOLD = 1024 * 1024

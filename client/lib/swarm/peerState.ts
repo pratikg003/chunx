@@ -10,6 +10,9 @@
 
 import { Bitfield } from '../chunkStore/bitfield'
 
+/** Shortest span throughput() divides by while warming up. */
+const WARMUP_FLOOR_MS = 250
+
 export class RemotePeerState {
   private bits: Bitfield
   /** chunk index → time we sent the REQUEST, in insertion order. */
@@ -18,6 +21,8 @@ export class RemotePeerState {
   private readonly incoming = new Set<number>()
   /** (time, bytes) of chunks received from this peer within the window. */
   private samples: { at: number; bytes: number }[] = []
+  /** Time of the first chunk ever received from them, for the warm-up span. */
+  private firstSampleAt: number | undefined
   private readonly throughputWindowMs: number
   private corrupt = 0
 
@@ -145,16 +150,24 @@ export class RemotePeerState {
 
   /** A chunk of `bytes` arrived from them at `now`. */
   recordReceived(bytes: number, now: number) {
+    this.firstSampleAt ??= now
     this.samples.push({ at: now, bytes })
     this.prune(now)
   }
 
-  /** Bytes per second received from them over the last throughputWindowMs. */
+  /**
+   * Bytes per second received from them over the last throughputWindowMs.
+   * Until a full window has passed since their first chunk, it divides by the
+   * time elapsed since then instead (at least WARMUP_FLOOR_MS), so a fresh
+   * peer's rate isn't underestimated while the pipeline ramps up.
+   */
   throughput(now: number): number {
     this.prune(now)
+    if (this.firstSampleAt === undefined) return 0
     let total = 0
     for (const s of this.samples) total += s.bytes
-    return (total * 1000) / this.throughputWindowMs
+    const span = Math.min(this.throughputWindowMs, Math.max(WARMUP_FLOOR_MS, now - this.firstSampleAt))
+    return (total * 1000) / span
   }
 
   /** They sent a chunk that failed its hash check. */

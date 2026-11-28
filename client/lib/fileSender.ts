@@ -1,9 +1,6 @@
 import { encodeFrame } from "./frame";
+import { BUFFER_PAUSE_THRESHOLD, BUFFER_RESUME_THRESHOLD, CHUNK_SIZE } from "./transferConstants";
 import { DataChannelControlMessage, SendProgress } from "./types";
-
-export const CHUNK_SIZE = 64 * 1024 // 64Kb payload per chunk (each frame adds a 22-byte header)
-const BUFFER_PAUSE_THRESHOLD = 1 * 1024 * 1024; // pause when buffer > 1Mb
-const BUFFER_RESUME_THRESHOLD = 256 * 1024; // resume when buffer < 256Kb
 
 // ============================================================================
 // HELPER: WAIT FOR BUFFER TO DRAIN

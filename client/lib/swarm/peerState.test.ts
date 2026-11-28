@@ -88,9 +88,19 @@ describe('RemotePeerState', () => {
       expect(p.throughput(0)).toBe(0)
       p.recordReceived(1000, 100)
       p.recordReceived(3000, 600)
-      expect(p.throughput(1000)).toBe(4000)
       expect(p.throughput(1100)).toBe(3000) // the sample at 100 has left the window
+      expect(p.throughput(1599)).toBe(3000)
       expect(p.throughput(5000)).toBe(0)
+    })
+
+    it('divides by the elapsed time while warming up, at least 250 ms', () => {
+      const p = new RemotePeerState('p', 10, { throughputWindowMs: 1000 })
+      p.recordReceived(1000, 100)
+      expect(p.throughput(100)).toBe(4000) // floor: 1000 bytes / 250 ms
+      expect(p.throughput(350)).toBe(4000)
+      p.recordReceived(1000, 600)
+      expect(p.throughput(600)).toBe(4000) // 2000 bytes / 500 ms
+      expect(p.throughput(1100)).toBe(1000) // full window: only the sample at 600 is left
     })
 
     it('counts corrupt chunks', () => {
