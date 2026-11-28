@@ -1,0 +1,327 @@
+// ============================================================================
+// BROADCAST SESSION
+//
+// Runs mesh broadcasts for one member of a session, without React. The
+// session page feeds it signaling messages (handleSignal), open peer
+// channels (addPeer/removePeer) and DataChannel messages (handleMessage),
+// and renders the BroadcastView it emits.
+//
+// One broadcast at a time, enforced by the signaling server's lock:
+// - Sending: startBroadcast() claims the lock; on GRANTED a SendRun goes to
+//   every peer connected at that moment. When they are all done (or gone) the
+//   lock is released.
+// - Receiving: a MANIFEST from a peer starts a ReceiveRun (everyone receives
+//   automatically; decline() leaves). The run ends when the lock is released.
+//
+// Frames for a transfer we don't know yet are buffered and replayed when its
+// MANIFEST arrives: another receiver's BITFIELD can beat the broadcaster's
+// MANIFEST, since they travel on different channels.
+// Wire format: docs/specs/protocol.md.
+// ============================================================================
+
+import { createChunkStore } from '../chunkStore'
+import type { ChunkStore, ChunkStoreMeta, ExportHandle } from '../chunkStore/types'
+import type { ClientMessage, DataChannelControlMessage, ServerMessage } from '../types'
+import type { SwarmChannel } from './channel'
+import { decodeSwarmMessage, parseManifest, type SwarmMessage } from './protocol'
+import { ReceiveRun, type ReceivePhase } from './receiveRun'
+import { newStats, type BroadcastStats, type RunHost } from './runHost'
+import { SendRun } from './sendRun'
+import { sha256 } from './verifier'
+
+/** Frames buffered while no transfer is running. */
+const MAX_EARLY = 1024
+
+export type SendView = {
+  role: 'send'
+  phase: 'claiming' | 'sending' | 'sent' | 'cancelled' | 'failed'
+  fileName: string
+  size: number
+  /** 0–1: mean share of the file the receivers hold. */
+  progress: number
+  receivers: number
+  done: number
+  /** Receivers that declined, failed or disconnected. */
+  left: number
+  error: string | null
+}
+
+export type ReceiveView = {
+  role: 'receive'
+  phase: ReceivePhase
+  fileName: string
+  size: number
+  progress: number
+  senderId: string
+  /** Peers in the swarm, the broadcaster included. */
+  peers: number
+  saved: boolean
+  saving: boolean
+  saveError: string | null
+  /** The memory fallback holds a large file. */
+  memoryWarning: boolean
+  error: string | null
+}
+
+export interface BroadcastView {
+  selfId: string | null
+  /** Who holds the broadcast lock. */
+  lockHolder: string | null
+  /** Our last claim was denied: the holder at that time. */
+  denied: string | null
+  transfer: SendView | ReceiveView | null
+}
+
+export interface BroadcastSessionOptions {
+  /** Sends BROADCAST_CLAIM / BROADCAST_RELEASE to the signaling server. */
+  sendSignal: (msg: ClientMessage) => void
+  createStore?: (meta: ChunkStoreMeta) => Promise<ChunkStore>
+  /** True when there's no save picker: export as a download on completion. */
+  autoDownload?: boolean
+  sha256?: (bytes: Uint8Array) => Promise<Uint8Array>
+  now?: () => number
+  random?: () => number
+}
+
+type Run = SendRun | ReceiveRun
+
+export class BroadcastSession {
+  private selfId: string | null = null
+  private lockHolder: string | null = null
+  private denied: string | null = null
+  private readonly channels = new Map<string, { channel: SwarmChannel; off: () => void }>()
+  private run: Run | null = null
+  /** A file waiting for the lock, or a send that failed before it started. */
+  private pending: { file: File; phase: 'claiming' | 'failed'; error: string | null } | null = null
+  private early: { from: string; msg: SwarmMessage }[] = []
+  private readonly listeners = new Set<(view: BroadcastView) => void>()
+  private destroyed = false
+  /** Counters for the current or last transfer. */
+  stats: BroadcastStats | null = null
+
+  constructor(private readonly opts: BroadcastSessionOptions) {}
+
+  // --- Inputs -----------------------------------------------------------------
+
+  handleSignal(msg: ServerMessage) {
+    if (this.destroyed) return
+    switch (msg.type) {
+      case 'JOINED':
+        this.selfId = msg.peerId
+        this.lockHolder = msg.broadcastHolder
+        break
+      case 'BROADCAST_GRANTED':
+        this.onGranted()
+        break
+      case 'BROADCAST_DENIED':
+        if (this.pending?.phase !== 'claiming') return
+        this.pending = null
+        this.denied = msg.holder
+        break
+      case 'BROADCAST_STATE':
+        this.lockHolder = msg.holder
+        if (msg.holder === null) this.denied = null
+        if (this.run instanceof ReceiveRun && this.run.serving && msg.holder !== this.run.senderId) this.run.end()
+        break
+      default:
+        return
+    }
+    this.emit()
+  }
+
+  /** A peer's channel opened. */
+  addPeer(peerId: string, channel: SwarmChannel) {
+    if (this.destroyed) return
+    this.channels.get(peerId)?.off()
+    this.channels.set(peerId, { channel, off: channel.onDrain(() => this.run?.pump()) })
+    this.emit()
+  }
+
+  /** A peer left, or its channel closed. */
+  removePeer(peerId: string) {
+    const entry = this.channels.get(peerId)
+    if (!entry) return
+    entry.off()
+    this.channels.delete(peerId)
+    this.early = this.early.filter((e) => e.from !== peerId)
+    if (this.run?.serving) this.run.peerGone(peerId)
+    this.emit()
+  }
+
+  handleMessage(from: string, msg: DataChannelControlMessage | ArrayBuffer) {
+    if (this.destroyed) return
+    if (msg instanceof ArrayBuffer) {
+      let decoded: SwarmMessage
+      try {
+        decoded = decodeSwarmMessage(msg)
+      } catch {
+        return
+      }
+      const run = this.run
+      if (run?.serving) {
+        if (decoded.transferId === run.transferId) run.handleFrame(from, decoded)
+      } else if (this.early.length < MAX_EARLY) {
+        this.early.push({ from, msg: decoded })
+      }
+      return
+    }
+    if (typeof msg !== 'object' || msg === null) return
+    if (msg.type === 'MANIFEST') this.onManifest(from, msg)
+    else if (msg.type === 'LEAVE' && this.run?.serving && this.run.transferId === msg.transferId) this.run.peerGone(from)
+  }
+
+  // --- Actions ----------------------------------------------------------------
+
+  /** Broadcast `file` to every connected peer. Claims the lock first. */
+  startBroadcast(file: File) {
+    if (this.destroyed || this.pending?.phase === 'claiming') return
+    if (this.run instanceof SendRun && this.run.serving) return
+    // A MANIFEST can arrive before the BROADCAST_STATE naming its sender.
+    const holder = this.lockHolder ?? (this.run?.serving ? (this.run as ReceiveRun).senderId : null)
+    if (holder !== null && holder !== this.selfId) {
+      this.denied = holder
+      this.emit()
+      return
+    }
+    this.pending = { file, phase: 'claiming', error: null }
+    this.denied = null
+    this.opts.sendSignal({ type: 'BROADCAST_CLAIM' })
+    this.emit()
+  }
+
+  /** Stop our broadcast (or our pending claim). */
+  cancel() {
+    if (this.pending?.phase === 'claiming') {
+      this.pending = null
+    } else if (this.run instanceof SendRun && this.run.serving) {
+      this.run.cancel()
+      this.opts.sendSignal({ type: 'BROADCAST_RELEASE' })
+    } else {
+      return
+    }
+    this.emit()
+  }
+
+  /** Stop receiving the current broadcast. */
+  decline() {
+    if (this.run instanceof ReceiveRun) this.run.decline()
+  }
+
+  /** Where to save the file being received (picked from a click handler). */
+  setSaveHandle(handle: ExportHandle) {
+    if (this.run instanceof ReceiveRun) this.run.setSaveHandle(handle)
+  }
+
+  onChange(cb: (view: BroadcastView) => void): () => void {
+    this.listeners.add(cb)
+    return () => {
+      this.listeners.delete(cb)
+    }
+  }
+
+  getView(): BroadcastView {
+    return { selfId: this.selfId, lockHolder: this.lockHolder, denied: this.denied, transfer: this.transferView() }
+  }
+
+  /** Leaving the session: stop everything and release any store. */
+  destroy() {
+    if (this.destroyed) return
+    if (this.run instanceof SendRun && this.run.serving) this.opts.sendSignal({ type: 'BROADCAST_RELEASE' })
+    this.run?.destroy()
+    this.destroyed = true
+    for (const { off } of this.channels.values()) off()
+    this.channels.clear()
+    this.listeners.clear()
+  }
+
+  // --- Internals --------------------------------------------------------------
+
+  private onGranted() {
+    const pending = this.pending
+    if (pending?.phase !== 'claiming') {
+      // Cancelled while claiming (or a stray grant): give the lock back.
+      if (!(this.run instanceof SendRun && this.run.serving)) this.opts.sendSignal({ type: 'BROADCAST_RELEASE' })
+      return
+    }
+    const receivers = [...this.channels.keys()]
+    if (receivers.length === 0) {
+      this.pending = { ...pending, phase: 'failed', error: 'Nobody is connected to send to' }
+      this.opts.sendSignal({ type: 'BROADCAST_RELEASE' })
+      return
+    }
+    this.pending = null
+    this.run?.destroy()
+    this.early = []
+    const host = this.host(this.selfId ?? '')
+    const run = new SendRun(pending.file, receivers, host, () => this.opts.sendSignal({ type: 'BROADCAST_RELEASE' }))
+    host.stats.transferId = run.transferId
+    this.run = run
+    run.start()
+  }
+
+  private onManifest(from: string, raw: unknown) {
+    const manifest = parseManifest(raw)
+    if (!manifest || from === this.selfId) return
+    if (this.run?.serving) return // one broadcast at a time
+    if (this.lockHolder !== null && this.lockHolder !== from) return
+
+    this.run?.destroy()
+    const host = this.host(from)
+    host.stats.transferId = manifest.transferId
+    const run = new ReceiveRun(manifest, from, host)
+    this.run = run
+    const early = this.early
+    this.early = []
+    for (const e of early) if (e.msg.transferId === manifest.transferId) run.handleFrame(e.from, e.msg)
+    void run.init()
+    this.emit()
+  }
+
+  private host(senderId: string): RunHost {
+    const stats = newStats('', senderId)
+    this.stats = stats
+    const host: RunHost = {
+      selfId: this.selfId ?? '',
+      channel: (peerId) => this.channels.get(peerId)?.channel,
+      connectedPeers: () => [...this.channels.keys()],
+      now: this.opts.now ?? (() => performance.now()),
+      random: this.opts.random ?? Math.random,
+      sha256: this.opts.sha256 ?? sha256,
+      createStore: this.opts.createStore ?? createChunkStore,
+      autoDownload: this.opts.autoDownload ?? true,
+      stats,
+      changed: () => this.emit(),
+    }
+    return host
+  }
+
+  private transferView(): SendView | ReceiveView | null {
+    const p = this.pending
+    if (p) {
+      return {
+        role: 'send', phase: p.phase, fileName: p.file.name, size: p.file.size,
+        progress: 0, receivers: 0, done: 0, left: 0, error: p.error,
+      }
+    }
+    const run = this.run
+    if (!run) return null
+    if (run instanceof SendRun) {
+      return {
+        role: 'send', phase: run.phase, fileName: run.manifest.name, size: run.manifest.size,
+        progress: run.progress, ...run.counts, error: null,
+      }
+    }
+    return {
+      role: 'receive', phase: run.phase, fileName: run.manifest.name, size: run.manifest.size,
+      progress: run.progress, senderId: run.senderId, peers: run.peerCount,
+      saved: run.saved, saving: run.saving, saveError: run.saveError,
+      memoryWarning: run.memoryWarning, error: run.error,
+    }
+  }
+
+  private emit() {
+    if (this.destroyed) return
+    const view = this.getView()
+    for (const cb of this.listeners) cb(view)
+  }
+}

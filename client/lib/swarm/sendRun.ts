@@ -1,0 +1,229 @@
+// ============================================================================
+// SEND RUN (the broadcaster's side of one broadcast)
+//
+// The receivers are the peers whose channel was open when the lock was
+// granted. Each gets the MANIFEST and a full BITFIELD, then the run only
+// answers REQUESTs through an Uploader in seeding mode. Hashes are computed
+// lazily, HASH_RUN chunks at a time: before the first chunk of a run goes to
+// anyone, its HASHES go to every receiver (so on each ordered channel they
+// precede any of that run's chunks, and a receiver can check a chunk passed
+// on by another receiver as soon as it arrives).
+//
+// The run is finished when every receiver has sent DONE, LEAVE, or dropped
+// its channel; the session then releases the broadcast lock.
+// ============================================================================
+
+import { Bitfield } from '../chunkStore/bitfield'
+import { expectedChunkLength } from '../chunkStore/types'
+import { newTransferId } from '../frame'
+import { CHUNK_SIZE } from '../transferConstants'
+import { RemotePeerState } from './peerState'
+import { PieceServer } from './pieceServer'
+import { encodeSwarmMessage, MAX_HASHES_PER_MESSAGE, type SwarmManifest, type SwarmMessage } from './protocol'
+import { countSent, type RunHost } from './runHost'
+import { Uploader } from './uploader'
+
+/** Chunks hashed (and announced in one HASHES message) at a time. */
+export const HASH_RUN = 64
+
+export type SendPhase = 'sending' | 'sent' | 'cancelled'
+type ReceiverStatus = 'receiving' | 'done' | 'left'
+
+export class SendRun {
+  readonly role = 'send' as const
+  readonly manifest: SwarmManifest
+  phase: SendPhase = 'sending'
+  private readonly states = new Map<string, RemotePeerState>()
+  private readonly status = new Map<string, ReceiverStatus>()
+  private readonly uploader: Uploader
+  private readonly server: PieceServer
+  private readonly hashRuns = new Map<number, Promise<void>>()
+
+  constructor(
+    private readonly file: File,
+    receivers: string[],
+    private readonly host: RunHost,
+    private readonly onFinished: () => void,
+  ) {
+    const chunkSize = CHUNK_SIZE
+    this.manifest = {
+      transferId: newTransferId(),
+      name: file.name,
+      size: file.size,
+      mimeType: file.type || 'application/octet-stream',
+      chunkSize,
+      chunkCount: Math.ceil(file.size / chunkSize),
+    }
+    const { chunkCount } = this.manifest
+    this.uploader = new Uploader({ chunkCount, has: () => true, isBroadcaster: true })
+    for (const peerId of receivers) {
+      const state = new RemotePeerState(peerId, chunkCount)
+      this.states.set(peerId, state)
+      this.status.set(peerId, 'receiving')
+      this.uploader.addPeer(state)
+    }
+    this.server = new PieceServer({
+      transferId: this.manifest.transferId,
+      meta: this.manifest,
+      uploader: this.uploader,
+      channel: (peerId) => host.channel(peerId),
+      read: (index) => this.readPiece(index),
+      onSent: (peerId, _index, bytes) => countSent(host.stats, peerId, bytes),
+      onReject: () => host.stats.rejectsSent++,
+    })
+  }
+
+  get transferId(): string {
+    return this.manifest.transferId
+  }
+
+  /** Still exchanging messages for this transfer. */
+  get serving(): boolean {
+    return this.phase === 'sending'
+  }
+
+  /** Sends every receiver the MANIFEST and our (full) BITFIELD. */
+  start() {
+    const full = new Bitfield(this.manifest.chunkCount)
+    full.fill()
+    const bitfield = encodeSwarmMessage({ type: 'BITFIELD', transferId: this.transferId, bits: full.toBytes() })
+    for (const peerId of this.status.keys()) {
+      const ch = this.host.channel(peerId)
+      ch?.sendControl({ type: 'MANIFEST', ...this.manifest })
+      ch?.sendFrame(bitfield)
+    }
+    this.host.changed()
+  }
+
+  handleFrame(from: string, msg: SwarmMessage) {
+    const state = this.states.get(from)
+    if (!this.serving || !state || this.status.get(from) === 'left') return
+    try {
+      switch (msg.type) {
+        case 'BITFIELD':
+          state.applyBitfield(msg.bits)
+          break
+        case 'HAVE':
+          state.applyHave(msg.index)
+          break
+        case 'DONE':
+          state.applyDone()
+          this.status.set(from, 'done')
+          this.checkFinished()
+          break
+        case 'REQUEST':
+          this.server.onRequest(from, msg.index)
+          return
+        case 'CANCEL':
+          this.server.onCancel(from, msg.index)
+          return
+        default:
+          return
+      }
+    } catch (err) {
+      console.warn(`[SWARM] Bad ${msg.type} from ${from}:`, err)
+      return
+    }
+    this.host.changed()
+  }
+
+  /** `peerId` sent LEAVE or its channel closed. */
+  peerGone(peerId: string) {
+    const s = this.status.get(peerId)
+    if (!this.serving || s === undefined || s === 'left') return
+    this.status.set(peerId, 'left')
+    this.uploader.removePeer(peerId)
+    this.checkFinished()
+    this.host.changed()
+  }
+
+  pump() {
+    this.server.pump()
+  }
+
+  /**
+   * Stop the broadcast. LEAVE from the broadcaster tells each receiver on
+   * the same ordered channel as the MANIFEST, so it can't be missed the way
+   * a BROADCAST_STATE racing a late MANIFEST could.
+   */
+  cancel() {
+    if (!this.serving) return
+    this.phase = 'cancelled'
+    this.server.stop()
+    const leave = { type: 'LEAVE', transferId: this.transferId } as const
+    for (const [peerId, s] of this.status) if (s !== 'left') this.host.channel(peerId)?.sendControl(leave)
+    this.host.changed()
+  }
+
+  destroy() {
+    if (this.serving) this.phase = 'cancelled'
+    this.server.stop()
+  }
+
+  /** Mean share of the file held by the receivers that are still in. */
+  get progress(): number {
+    const { chunkCount } = this.manifest
+    let sum = 0
+    let n = 0
+    for (const [peerId, s] of this.status) {
+      if (s === 'left') continue
+      n++
+      sum += s === 'done' || chunkCount === 0 ? 1 : this.states.get(peerId)!.haveCount / chunkCount
+    }
+    return n === 0 ? 1 : sum / n
+  }
+
+  get counts(): { receivers: number; done: number; left: number } {
+    let done = 0
+    let left = 0
+    for (const s of this.status.values()) {
+      if (s === 'done') done++
+      else if (s === 'left') left++
+    }
+    return { receivers: this.status.size, done, left }
+  }
+
+  // ---------------------------------------------------------------------------
+
+  private checkFinished() {
+    if (!this.serving) return
+    for (const s of this.status.values()) if (s === 'receiving') return
+    this.phase = 'sent'
+    this.server.stop()
+    this.onFinished()
+  }
+
+  private async readPiece(index: number): Promise<Uint8Array> {
+    await this.ensureHashes(Math.floor(index / HASH_RUN))
+    const start = index * this.manifest.chunkSize
+    return this.readRange(start, start + expectedChunkLength(this.manifest, index))
+  }
+
+  private async readRange(start: number, end: number): Promise<Uint8Array> {
+    return new Uint8Array(await this.file.slice(start, end).arrayBuffer())
+  }
+
+  /** Hashes run `run` and sends its HASHES to every receiver, once. */
+  private ensureHashes(run: number): Promise<void> {
+    let p = this.hashRuns.get(run)
+    if (!p) {
+      p = this.hashRun(run)
+      this.hashRuns.set(run, p)
+    }
+    return p
+  }
+
+  private async hashRun(run: number) {
+    const { chunkSize, chunkCount, size } = this.manifest
+    const first = run * HASH_RUN
+    const count = Math.min(HASH_RUN, chunkCount - first, MAX_HASHES_PER_MESSAGE)
+    const bytes = await this.readRange(first * chunkSize, Math.min(size, (first + count) * chunkSize))
+    const hashes: Uint8Array[] = []
+    for (let i = 0; i < count; i++) {
+      hashes.push(await this.host.sha256(bytes.subarray(i * chunkSize, (i + 1) * chunkSize)))
+    }
+    if (!this.serving) return
+    const frame = encodeSwarmMessage({ type: 'HASHES', transferId: this.transferId, start: first, hashes })
+    for (const [peerId, s] of this.status) if (s !== 'left') this.host.channel(peerId)?.sendFrame(frame)
+  }
+}

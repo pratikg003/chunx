@@ -109,7 +109,7 @@ describe('MemoryChunkStore', () => {
     expect(written[0].size).toBe(0)
   })
 
-  it('exports the assembled bytes to a picked handle, then closes', async () => {
+  it('exports the assembled bytes to a picked handle, then stays readable until abort', async () => {
     const { store, file } = await filledStore()
     const { handle, writable, written } = fakeHandle()
     await store.export({ kind: 'handle', handle })
@@ -118,6 +118,14 @@ describe('MemoryChunkStore', () => {
     expect(written[0].type).toBe('application/x-test')
     expect(new Uint8Array(await written[0].arrayBuffer())).toEqual(file)
     expect(writable.close).toHaveBeenCalledOnce()
+
+    // Sealed: reads keep working for other peers, writes don't.
+    expect(store.has(0)).toBe(true)
+    expect(store.isComplete()).toBe(true)
+    expect(await store.get(0)).toEqual(file.subarray(0, CHUNK))
+    await expect(store.put(0, new Uint8Array(CHUNK))).rejects.toThrow(ChunkStoreError)
+
+    await store.abort()
     expect(() => store.bitfield()).toThrow(ChunkStoreError)
     expect(store.has(0)).toBe(false)
   })

@@ -68,7 +68,14 @@ export class PeerConnection {
     dc.onmessage = (event) => {
       if (!this.onDataChannelMessage) return
       if (typeof event.data === 'string') {
-        this.onDataChannelMessage(JSON.parse(event.data) as DataChannelControlMessage)
+        let msg: DataChannelControlMessage
+        try {
+          msg = JSON.parse(event.data) as DataChannelControlMessage
+        } catch {
+          console.warn('[PEER] Ignoring a control message that is not JSON')
+          return
+        }
+        this.onDataChannelMessage(msg)
       } else {
         this.onDataChannelMessage(event.data as ArrayBuffer)
       }

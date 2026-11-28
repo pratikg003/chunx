@@ -4,7 +4,7 @@
 // Where a receiver keeps the chunks of one file. Chunks can arrive in any
 // order and can be read back (to pass them on to other peers in a mesh
 // broadcast). Once every chunk is in, the file is exported to a handle the
-// user picked or as a download.
+// user picked or as a download; the store stays readable until abort().
 //
 // The store does not check chunk hashes: callers only put chunks that have
 // already passed their hash check.
@@ -54,9 +54,16 @@ export interface ChunkStore {
   /** ceil(chunkCount / 8) bytes; chunk i is bit (0x80 >> (i % 8)) of byte i >> 3. */
   bitfield(): Uint8Array
   isComplete(): boolean
-  /** Write the finished file out, then release the store. Throws unless complete. */
+  /**
+   * Write the finished file out. Throws unless complete. The store is then
+   * sealed: put() throws, but get()/has()/bitfield() keep working (to serve
+   * other peers) and export() can run again, until abort() releases it.
+   */
   export(target: ExportTarget): Promise<void>
-  /** Discard all data. Idempotent; every later call except abort() throws. */
+  /**
+   * Release the store and discard its data (also how an exported store is
+   * freed). Idempotent; every later call except abort() throws.
+   */
   abort(): Promise<void>
 }
 

@@ -11,9 +11,9 @@
 //   18      4     chunkIndex  (u32)
 //   22      n     payload
 //
-// CHUNK is the only type the 1:1 transfer uses. The others are the mesh
-// broadcast (swarm) messages, encoded by lib/swarm/protocol.ts; for them the
-// chunkIndex field carries the chunk index (or the first index, for HASHES).
+// Every type is a mesh broadcast (swarm) message, encoded by
+// lib/swarm/protocol.ts (CHUNK is its PIECE); the chunkIndex field carries the
+// chunk index (or the first index, for HASHES).
 //
 // Full spec: docs/specs/protocol.md.
 // ============================================================================

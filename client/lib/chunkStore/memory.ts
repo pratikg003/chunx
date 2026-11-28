@@ -25,6 +25,8 @@ export class MemoryChunkStore implements ChunkStore {
   private readonly chunks: (Uint8Array | undefined)[]
   private readonly bits: Bitfield
   private closed = false
+  /** Exported at least once: no more puts, reads still work until abort(). */
+  private sealed = false
 
   constructor(readonly meta: ChunkStoreMeta) {
     validateMeta(meta)
@@ -38,6 +40,7 @@ export class MemoryChunkStore implements ChunkStore {
 
   async put(index: number, bytes: Uint8Array): Promise<void> {
     this.assertOpen()
+    if (this.sealed) throw new ChunkStoreError('store is sealed')
     checkChunk(this.meta, index, bytes)
     if (this.bits.has(index)) return
     this.chunks[index] = bytes.slice()
@@ -69,8 +72,8 @@ export class MemoryChunkStore implements ChunkStore {
     this.assertOpen()
     if (!this.bits.isComplete()) throw new ChunkStoreError('cannot export an incomplete file')
     const blob = new Blob(this.chunks as BlobPart[], { type: this.meta.mimeType })
+    this.sealed = true
     await exportBlob(blob, this.meta, target)
-    this.release()
   }
 
   async abort(): Promise<void> {

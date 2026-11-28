@@ -1,4 +1,4 @@
-// Shared by the 1:1 sender (fileSender.ts) and the mesh uploader (swarm/uploader.ts).
+// Shared by the swarm Uploader/PieceServer and the DataChannel adapter (swarm/channel.ts).
 
 /** Payload bytes per chunk. Each frame adds a 22-byte header. */
 export const CHUNK_SIZE = 64 * 1024

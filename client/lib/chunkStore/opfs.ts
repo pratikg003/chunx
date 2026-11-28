@@ -112,6 +112,8 @@ export class OpfsChunkStore implements ChunkStore {
   private nextId = 1
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
   private cleanupTimer: ReturnType<typeof setTimeout> | null = null
+  /** Date.now() of the last download export, which may still be reading the file. */
+  private downloadStartedAt: number | null = null
   private destroyed: Promise<void> | null = null
   private workerBroken = false
 
@@ -194,9 +196,9 @@ export class OpfsChunkStore implements ChunkStore {
   }
 
   /**
-   * Close the file, export it, then delete it. If exporting to a handle
-   * fails the store stays sealed (chunks can still be read) and export can
-   * be retried with another target.
+   * Close the file and export it. The store stays sealed: chunks can still be
+   * read (from the closed file) and export can run again, e.g. after a failed
+   * handle export. abort() deletes it.
    */
   async export(target: ExportTarget): Promise<void> {
     if (this.state === 'closed') throw new ChunkStoreError('store is closed')
@@ -211,19 +213,25 @@ export class OpfsChunkStore implements ChunkStore {
     // A disk-backed slice: the file is never copied into memory.
     const blob = this.sealedFile!.slice(0, this.meta.size, this.meta.mimeType)
     await exportBlob(blob, this.meta, target)
-
-    this.state = 'closed'
-    if (target.kind === 'download') {
-      // The download reads the OPFS file asynchronously; delete it later.
-      const delay = this.opts.downloadCleanupMs ?? DOWNLOAD_CLEANUP_MS
-      this.cleanupTimer = setTimeout(() => void this.destroy(), delay)
-    } else {
-      await this.destroy()
-    }
+    // The download reads the OPFS file asynchronously; abort() waits for it.
+    if (target.kind === 'download') this.downloadStartedAt = Date.now()
   }
 
+  /**
+   * Close the store and delete its data. After a download export the file is
+   * kept until downloadCleanupMs after that download started.
+   */
   async abort(): Promise<void> {
+    if (this.state === 'closed') return this.destroyed ?? undefined
     this.state = 'closed'
+    this.sealedFile = null
+    if (this.downloadStartedAt !== null) {
+      const delay = (this.opts.downloadCleanupMs ?? DOWNLOAD_CLEANUP_MS) - (Date.now() - this.downloadStartedAt)
+      if (delay > 0) {
+        this.cleanupTimer = setTimeout(() => void this.destroy(), delay)
+        return
+      }
+    }
     await this.destroy()
   }
 

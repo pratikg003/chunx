@@ -111,12 +111,20 @@ test('OPFS store: out-of-order puts, bitfield, read-back and export to a handle'
         for (let k = 0; exportOk && k < SIZE; k++) if (out[k] !== ((k * 7 + (k >> 8)) & 0xff)) exportOk = false
         await root.removeEntry('export-target.bin')
 
-        let afterExport = ''
-        try { store.bitfield() } catch (e) { afterExport = (e as Error).name }
+        // Sealed after export: still readable (to serve peers), no more puts.
+        const last = await store.get(10)
+        const sealedReadOk = last.length === 1234 && last[0] === t.chunk(10, SIZE, CHUNK)[0]
+        let sealedPut = ''
+        try { await store.put(0, t.chunk(0, SIZE, CHUNK)) } catch (e) { sealedPut = (e as Error).name }
+        const dirsSealed = await t.storeDirs()
+
+        await store.abort()
+        let afterAbort = ''
+        try { store.bitfield() } catch (e) { afterAbort = (e as Error).name }
 
         return {
             kind: store.kind, id: store.id, dirsWhileOpen, bitfields, errors, readBackOk, complete,
-            exportOk, afterExport, dirsAfter: await t.storeDirs(),
+            exportOk, sealedReadOk, sealedPut, dirsSealed, afterAbort, dirsAfter: await t.storeDirs(),
         }
     }, { SIZE, CHUNK })
 
@@ -129,7 +137,10 @@ test('OPFS store: out-of-order puts, bitfield, read-back and export to a handle'
     expect(r.readBackOk).toBe(true)
     expect(r.complete).toBe(true)
     expect(r.exportOk).toBe(true)
-    expect(r.afterExport).toBe('ChunkStoreError')
+    expect(r.sealedReadOk).toBe(true)
+    expect(r.sealedPut).toBe('ChunkStoreError')
+    expect(r.dirsSealed).toEqual([r.id])
+    expect(r.afterAbort).toBe('ChunkStoreError')
     expect(r.dirsAfter).toEqual([])
 })
 
@@ -140,6 +151,7 @@ test('OPFS store: download export delivers the file and cleans up afterwards', a
         const store = await window.__chunkStore!.OpfsChunkStore.create(t.meta(SIZE, CHUNK), { downloadCleanupMs: 1000 })
         for (let i = store.meta.chunkCount - 1; i >= 0; i--) await store.put(i, t.chunk(i, SIZE, CHUNK))
         await store.export({ kind: 'download' })
+        await store.abort()
         return store.id
     }, { SIZE, CHUNK })
 
@@ -151,7 +163,7 @@ test('OPFS store: download export delivers the file and cleans up afterwards', a
     expect(bytes.length).toBe(SIZE)
     expect(createHash('sha256').update(bytes).digest('hex')).toBe(expectedSha256(SIZE))
 
-    // The OPFS copy stays until downloadCleanupMs has passed, then goes.
+    // abort() keeps the OPFS copy until downloadCleanupMs after the download started, then it goes.
     await expect.poll(() => page.evaluate(() => (window as unknown as Win).__t.storeDirs())).not.toContain(id)
 })
 
