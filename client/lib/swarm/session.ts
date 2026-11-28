@@ -11,7 +11,12 @@
 //   every peer connected at that moment. When they are all done (or gone) the
 //   lock is released.
 // - Receiving: a MANIFEST from a peer starts a ReceiveRun (everyone receives
-//   automatically; decline() leaves). The run ends when the lock is released.
+//   automatically; decline() leaves). The run ends when the lock is released,
+//   unless the broadcaster left first: then the receivers finish among
+//   themselves (see receiveRun.ts) and a new broadcast's MANIFEST is
+//   answered with LEAVE until they are done.
+// - A peer whose channel opens mid-broadcast joins it: the broadcaster sends
+//   it the MANIFEST, receivers their BITFIELD.
 //
 // Frames for a transfer we don't know yet are buffered and replayed when its
 // MANIFEST arrives: another receiver's BITFIELD can beat the broadcaster's
@@ -25,7 +30,7 @@ import type { ClientMessage, DataChannelControlMessage, ServerMessage } from '..
 import type { SwarmChannel } from './channel'
 import { decodeSwarmMessage, parseManifest, type SwarmMessage } from './protocol'
 import { ReceiveRun, type ReceivePhase } from './receiveRun'
-import { newStats, type BroadcastStats, type RunHost } from './runHost'
+import { newStats, RUN_DEFAULTS, type BroadcastStats, type RunHost, type RunTuning } from './runHost'
 import { SendRun } from './sendRun'
 import { sha256 } from './verifier'
 
@@ -53,8 +58,10 @@ export type ReceiveView = {
   size: number
   progress: number
   senderId: string
-  /** Peers in the swarm, the broadcaster included. */
+  /** Peers in the swarm, the broadcaster included while it is here. */
   peers: number
+  /** The broadcaster left; finishing with the other receivers. */
+  orphaned: boolean
   saved: boolean
   saving: boolean
   saveError: string | null
@@ -78,9 +85,19 @@ export interface BroadcastSessionOptions {
   createStore?: (meta: ChunkStoreMeta) => Promise<ChunkStore>
   /** True when there's no save picker: export as a download on completion. */
   autoDownload?: boolean
+  /** Close the connection to a peer that sent too many bad chunks. */
+  dropPeer?: (peerId: string, reason: string) => void
   sha256?: (bytes: Uint8Array) => Promise<Uint8Array>
   now?: () => number
   random?: () => number
+  /** Calls `fn` every `ms` until the returned function is called (default setInterval). */
+  every?: (ms: number, fn: () => void) => () => void
+  tuning?: Partial<RunTuning>
+}
+
+function every(ms: number, fn: () => void): () => void {
+  const id = setInterval(fn, ms)
+  return () => clearInterval(id)
 }
 
 type Run = SendRun | ReceiveRun
@@ -121,7 +138,10 @@ export class BroadcastSession {
       case 'BROADCAST_STATE':
         this.lockHolder = msg.holder
         if (msg.holder === null) this.denied = null
-        if (this.run instanceof ReceiveRun && this.run.serving && msg.holder !== this.run.senderId) this.run.end()
+        // A receiver finishing without its broadcaster ignores the lock.
+        if (this.run instanceof ReceiveRun && this.run.serving && !this.run.orphaned && msg.holder !== this.run.senderId) {
+          this.run.end()
+        }
         break
       default:
         return
@@ -134,6 +154,9 @@ export class BroadcastSession {
     if (this.destroyed) return
     this.channels.get(peerId)?.off()
     this.channels.set(peerId, { channel, off: channel.onDrain(() => this.run?.pump()) })
+    const run = this.run
+    if (run instanceof SendRun) run.addReceiver(peerId)
+    else run?.peerConnected(peerId)
     this.emit()
   }
 
@@ -166,8 +189,12 @@ export class BroadcastSession {
       return
     }
     if (typeof msg !== 'object' || msg === null) return
-    if (msg.type === 'MANIFEST') this.onManifest(from, msg)
-    else if (msg.type === 'LEAVE' && this.run?.serving && this.run.transferId === msg.transferId) this.run.peerGone(from)
+    if (msg.type === 'MANIFEST') {
+      this.onManifest(from, msg)
+    } else if (msg.type === 'LEAVE' && this.run?.serving && this.run.transferId === msg.transferId) {
+      if (this.run instanceof ReceiveRun) this.run.peerLeft(from)
+      else this.run.peerGone(from)
+    }
   }
 
   // --- Actions ----------------------------------------------------------------
@@ -176,6 +203,8 @@ export class BroadcastSession {
   startBroadcast(file: File) {
     if (this.destroyed || this.pending?.phase === 'claiming') return
     if (this.run instanceof SendRun && this.run.serving) return
+    // Still finishing a broadcast whose sender left: others may need our chunks.
+    if (this.run instanceof ReceiveRun && this.run.serving && this.run.orphaned) return
     // A MANIFEST can arrive before the BROADCAST_STATE naming its sender.
     const holder = this.lockHolder ?? (this.run?.serving ? (this.run as ReceiveRun).senderId : null)
     if (holder !== null && holder !== this.selfId) {
@@ -223,10 +252,14 @@ export class BroadcastSession {
     return { selfId: this.selfId, lockHolder: this.lockHolder, denied: this.denied, transfer: this.transferView() }
   }
 
-  /** Leaving the session: stop everything and release any store. */
+  /**
+   * Leaving the session: stop everything and release any store. A running
+   * broadcast's lock is not released here: the server frees it when our
+   * socket closes, after PEER_LEFT, so receivers see that the broadcaster
+   * left (and may finish without it) rather than a finished broadcast.
+   */
   destroy() {
     if (this.destroyed) return
-    if (this.run instanceof SendRun && this.run.serving) this.opts.sendSignal({ type: 'BROADCAST_RELEASE' })
     this.run?.destroy()
     this.destroyed = true
     for (const { off } of this.channels.values()) off()
@@ -262,7 +295,14 @@ export class BroadcastSession {
   private onManifest(from: string, raw: unknown) {
     const manifest = parseManifest(raw)
     if (!manifest || from === this.selfId) return
-    if (this.run?.serving) return // one broadcast at a time
+    if (this.run?.serving) {
+      // One broadcast at a time. Finishing one whose sender left (the lock is
+      // free), we tell the new broadcaster not to wait for us.
+      if (this.run instanceof ReceiveRun && this.run.orphaned) {
+        this.channels.get(from)?.channel.sendControl({ type: 'LEAVE', transferId: manifest.transferId })
+      }
+      return
+    }
     if (this.lockHolder !== null && this.lockHolder !== from) return
 
     this.run?.destroy()
@@ -288,7 +328,10 @@ export class BroadcastSession {
       random: this.opts.random ?? Math.random,
       sha256: this.opts.sha256 ?? sha256,
       createStore: this.opts.createStore ?? createChunkStore,
+      every: this.opts.every ?? every,
+      dropPeer: (peerId, reason) => this.opts.dropPeer?.(peerId, reason),
       autoDownload: this.opts.autoDownload ?? true,
+      tuning: { ...RUN_DEFAULTS, ...this.opts.tuning },
       stats,
       changed: () => this.emit(),
     }
@@ -313,7 +356,7 @@ export class BroadcastSession {
     }
     return {
       role: 'receive', phase: run.phase, fileName: run.manifest.name, size: run.manifest.size,
-      progress: run.progress, senderId: run.senderId, peers: run.peerCount,
+      progress: run.progress, senderId: run.senderId, peers: run.peerCount, orphaned: run.orphaned,
       saved: run.saved, saving: run.saving, saveError: run.saveError,
       memoryWarning: run.memoryWarning, error: run.error,
     }

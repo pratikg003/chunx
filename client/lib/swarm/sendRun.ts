@@ -9,6 +9,9 @@
 // precede any of that run's chunks, and a receiver can check a chunk passed
 // on by another receiver as soon as it arrives).
 //
+// A peer whose channel opens mid-broadcast joins as a receiver (addReceiver):
+// it gets the MANIFEST, the BITFIELD and every HASHES message sent so far.
+//
 // The run is finished when every receiver has sent DONE, LEAVE, or dropped
 // its channel; the session then releases the broadcast lock.
 // ============================================================================
@@ -38,6 +41,11 @@ export class SendRun {
   private readonly uploader: Uploader
   private readonly server: PieceServer
   private readonly hashRuns = new Map<number, Promise<void>>()
+  /** HASHES frames already sent, by run, for late joiners. */
+  private readonly hashFrames = new Map<number, ArrayBuffer>()
+  /** Receivers still in that hold each chunk. */
+  private readonly copies: Uint16Array
+  private readonly fullBitfield: ArrayBuffer
 
   constructor(
     private readonly file: File,
@@ -55,13 +63,12 @@ export class SendRun {
       chunkCount: Math.ceil(file.size / chunkSize),
     }
     const { chunkCount } = this.manifest
+    this.copies = new Uint16Array(chunkCount)
+    const full = new Bitfield(chunkCount)
+    full.fill()
+    this.fullBitfield = encodeSwarmMessage({ type: 'BITFIELD', transferId: this.manifest.transferId, bits: full.toBytes() })
     this.uploader = new Uploader({ chunkCount, has: () => true, isBroadcaster: true })
-    for (const peerId of receivers) {
-      const state = new RemotePeerState(peerId, chunkCount)
-      this.states.set(peerId, state)
-      this.status.set(peerId, 'receiving')
-      this.uploader.addPeer(state)
-    }
+    for (const peerId of receivers) this.addState(peerId)
     this.server = new PieceServer({
       transferId: this.manifest.transferId,
       meta: this.manifest,
@@ -84,14 +91,21 @@ export class SendRun {
 
   /** Sends every receiver the MANIFEST and our (full) BITFIELD. */
   start() {
-    const full = new Bitfield(this.manifest.chunkCount)
-    full.fill()
-    const bitfield = encodeSwarmMessage({ type: 'BITFIELD', transferId: this.transferId, bits: full.toBytes() })
-    for (const peerId of this.status.keys()) {
-      const ch = this.host.channel(peerId)
-      ch?.sendControl({ type: 'MANIFEST', ...this.manifest })
-      ch?.sendFrame(bitfield)
-    }
+    for (const peerId of this.status.keys()) this.introduce(peerId)
+    this.host.changed()
+  }
+
+  /**
+   * A peer whose channel opened mid-broadcast: it becomes a receiver, and
+   * gets every HASHES message sent so far (runs still being hashed reach it
+   * when they finish, like everyone else).
+   */
+  addReceiver(peerId: string) {
+    if (!this.serving || this.status.has(peerId)) return
+    this.addState(peerId)
+    this.introduce(peerId)
+    const ch = this.host.channel(peerId)
+    for (const run of [...this.hashFrames.keys()].sort((a, b) => a - b)) ch?.sendFrame(this.hashFrames.get(run)!)
     this.host.changed()
   }
 
@@ -101,13 +115,20 @@ export class SendRun {
     try {
       switch (msg.type) {
         case 'BITFIELD':
-          state.applyBitfield(msg.bits)
+          this.uncount(state)
+          try {
+            state.applyBitfield(msg.bits)
+          } finally {
+            this.count(state)
+          }
           break
         case 'HAVE':
-          state.applyHave(msg.index)
+          if (state.applyHave(msg.index) && this.copies[msg.index]++ === 0) this.host.stats.covered++
           break
         case 'DONE':
+          this.uncount(state)
           state.applyDone()
+          this.count(state)
           this.status.set(from, 'done')
           this.checkFinished()
           break
@@ -132,6 +153,7 @@ export class SendRun {
     const s = this.status.get(peerId)
     if (!this.serving || s === undefined || s === 'left') return
     this.status.set(peerId, 'left')
+    this.uncount(this.states.get(peerId)!)
     this.uploader.removePeer(peerId)
     this.checkFinished()
     this.host.changed()
@@ -185,6 +207,33 @@ export class SendRun {
 
   // ---------------------------------------------------------------------------
 
+  private addState(peerId: string) {
+    const state = new RemotePeerState(peerId, this.manifest.chunkCount)
+    this.states.set(peerId, state)
+    this.status.set(peerId, 'receiving')
+    this.uploader.addPeer(state)
+  }
+
+  /** MANIFEST and our full BITFIELD. */
+  private introduce(peerId: string) {
+    const ch = this.host.channel(peerId)
+    ch?.sendControl({ type: 'MANIFEST', ...this.manifest })
+    ch?.sendFrame(this.fullBitfield)
+  }
+
+  /** Adds (or with uncount, removes) what `state` holds to the coverage count. */
+  private count(state: RemotePeerState) {
+    for (let i = 0; i < this.manifest.chunkCount; i++) {
+      if (state.has(i) && this.copies[i]++ === 0) this.host.stats.covered++
+    }
+  }
+
+  private uncount(state: RemotePeerState) {
+    for (let i = 0; i < this.manifest.chunkCount; i++) {
+      if (state.has(i) && --this.copies[i] === 0) this.host.stats.covered--
+    }
+  }
+
   private checkFinished() {
     if (!this.serving) return
     for (const s of this.status.values()) if (s === 'receiving') return
@@ -224,6 +273,7 @@ export class SendRun {
     }
     if (!this.serving) return
     const frame = encodeSwarmMessage({ type: 'HASHES', transferId: this.transferId, start: first, hashes })
+    this.hashFrames.set(run, frame)
     for (const [peerId, s] of this.status) if (s !== 'left') this.host.channel(peerId)?.sendFrame(frame)
   }
 }

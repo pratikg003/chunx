@@ -222,6 +222,7 @@ describe('clean-up', () => {
     ['connection failed', (l: FakeLink) => l.setState('failed')],
     ['connection closed', (l: FakeLink) => l.setState('closed')],
     ['DataChannel closed', (l: FakeLink) => l.channelClosed()],
+    ['drop() (it sent bad data)', (l: FakeLink) => manager.drop(l.peerId, 'bad chunks')],
   ])('drops a peer on %s, keeps it listed as failed until it leaves', (_, breakIt) => {
     const left: Array<[string, string]> = []
     manager.onPeerLeft((peerId, reason) => left.push([peerId, reason]))

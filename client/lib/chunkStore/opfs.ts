@@ -109,6 +109,8 @@ export class OpfsChunkStore implements ChunkStore {
   private readonly bits: Bitfield
   private state: State = 'open'
   private sealedFile: File | null = null
+  /** The worker is closing the file for the first export; reads wait for it. */
+  private sealing: Promise<void> | null = null
   private nextId = 1
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
   private cleanupTimer: ReturnType<typeof setTimeout> | null = null
@@ -175,6 +177,9 @@ export class OpfsChunkStore implements ChunkStore {
     if (this.state === 'closed') throw new ChunkStoreError('store is closed')
     const length = expectedChunkLength(this.meta, index)
     if (!this.bits.has(index)) throw new ChunkStoreError(`chunk ${index} is not held`)
+    // Once the worker has closed the file, only the sealed File can read it.
+    if (this.sealing) await this.sealing
+    if (this.state === 'closed') throw new ChunkStoreError('store is closed')
     if (this.sealedFile) {
       const start = index * this.meta.chunkSize
       return new Uint8Array(await this.sealedFile.slice(start, start + length).arrayBuffer())
@@ -205,10 +210,21 @@ export class OpfsChunkStore implements ChunkStore {
     if (!this.bits.isComplete()) throw new ChunkStoreError('cannot export an incomplete file')
 
     if (this.state === 'open') {
-      await this.call({ op: 'close' })
-      this.state = 'sealed'
-      const dir = await (await storesDir(false))!.getDirectoryHandle(this.id)
-      this.sealedFile = await (await dir.getFileHandle(DATA_FILE)).getFile()
+      this.sealing ??= (async () => {
+        try {
+          await this.call({ op: 'close' })
+          const dir = await (await storesDir(false))!.getDirectoryHandle(this.id)
+          const file = await (await dir.getFileHandle(DATA_FILE)).getFile()
+          if (this.state === 'open') {
+            this.state = 'sealed'
+            this.sealedFile = file
+          }
+        } finally {
+          this.sealing = null
+        }
+      })()
+      await this.sealing
+      if (this.state === 'closed') throw new ChunkStoreError('store is closed')
     }
     // A disk-backed slice: the file is never copied into memory.
     const blob = this.sealedFile!.slice(0, this.meta.size, this.meta.mimeType)

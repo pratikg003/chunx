@@ -12,7 +12,7 @@ import { connectionCode } from './verification'
  *
  * A connection whose state becomes `failed` or `closed`, or whose DataChannel
  * closes, is dropped and stays in the list as `failed` until the peer leaves
- * the signaling session. There is no retry yet (roadmap 2.7). A transient
+ * the signaling session, without retry (roadmap 2.7 kept this). A transient
  * `disconnected` state is ignored, since ICE often recovers from it.
  *
  * No React here: signaling, the connection factory and the verification code
@@ -100,6 +100,15 @@ export class PeerManager<L extends PeerLink = PeerConnection> {
   onPeerLeft(cb: Listener<[string, PeerLeftReason]>) { return this.listen(this.leftListeners, cb) }
   /** The peer list changed. */
   onChange(cb: Listener<[PeerInfo[]]>) { return this.listen(this.changeListeners, cb) }
+
+  /**
+   * Close the connection to `peerId` (e.g. it sent bad data). It is listed
+   * as failed and onPeerLeft fires, as for a connection that failed.
+   */
+  drop(peerId: string, reason: string) {
+    const link = this.entries.get(peerId)?.link
+    if (link) this.fail(peerId, link, reason)
+  }
 
   /** Stop listening to signaling and close every connection. */
   destroy() {

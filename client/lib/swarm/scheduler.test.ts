@@ -96,9 +96,9 @@ describe('Scheduler', () => {
     expect(withSender.s.schedule(NOW, () => false)).toEqual([req('S', 0)])
   })
 
-  it('never asks a peer twice for a chunk, except after a drop or (REJECTs) a peer leaving', () => {
+  it('never asks a peer twice for a chunk, except after a drop, or (REJECTs) a peer leaving or retryMs', () => {
     // Only chunk 0 is available, so there's no endgame. a is fastest, then b, then c.
-    const { s, states } = setup(3, { a: [0], b: [0], c: [0] }, { minPipeline: 1, maxPipeline: 1 })
+    const { s, states } = setup(3, { a: [0], b: [0], c: [0] }, { minPipeline: 1, maxPipeline: 1, retryMs: 500 })
     setThroughput(states.get('a')!, 30)
     setThroughput(states.get('b')!, 20)
     setThroughput(states.get('c')!, 10)
@@ -106,17 +106,88 @@ describe('Scheduler', () => {
     expect(s.schedule(NOW, all)).toEqual([req('a', 0)])
     s.onDropped('a', 0) // the verifier's hold was full: a may be asked again
     expect(s.schedule(NOW, all)).toEqual([req('a', 0)])
-    s.onRejected('a', 0)
+    s.onRejected('a', 0, NOW)
     expect(s.schedule(NOW, all)).toEqual([req('b', 0)])
-    s.onRejected('b', 0)
+    s.onRejected('b', 0, NOW)
     expect(s.schedule(NOW, all)).toEqual([req('c', 0)])
-    s.onCorrupt('c', 0)
+    expect(s.onCorrupt('c', 0)).toBe(false)
     expect(states.get('c')!.corruptCount).toBe(1)
     expect(s.schedule(NOW, all)).toEqual([]) // everyone has been asked
     expect(s.outstandingCount).toBe(0)
 
     s.removePeer('c') // REJECTs are forgotten when a peer leaves
     expect(s.schedule(NOW, all)).toEqual([req('a', 0)])
+    s.onRejected('a', 0, NOW)
+    expect(s.schedule(NOW + 499, all)).toEqual([req('b', 0)])
+    s.onRejected('b', 0, NOW + 499)
+    expect(s.schedule(NOW + 499, all)).toEqual([])
+    // ...and askable again once retryMs has passed.
+    expect(s.schedule(NOW + 500, all)).toEqual([req('a', 0)])
+  })
+
+  it('cancels requests that time out, halves that peer\'s pipeline, and asks again after retryMs', () => {
+    const { s, states } = setup(100, { a: 'all', b: 'all' }, {
+      maxPipeline: 8, initialTimeoutMs: 10_000, minTimeoutMs: 1000, timeoutFactor: 4, retryMs: 2000,
+    })
+    const a = states.get('a')!
+    a.recordReceived(8 * CHUNK, NOW - 1000) // 8 chunks/s over the 1 s warm-up span
+    setThroughput(states.get('b')!, 8)
+    expect(s.pipelineDepth('a', NOW)).toBe(8)
+    expect(s.requestTimeout('a', NOW)).toBe(1000) // nothing open yet: the floor
+    const first = s.schedule(NOW, all)
+    expect(first.filter((r) => r.peerId === 'a')).toHaveLength(8)
+    // 8 open chunks at 8 chunks/s should take 1 s; the timeout is 4×.
+    expect(s.requestTimeout('a', NOW)).toBe(4000)
+
+    expect(s.expire(NOW + 1000)).toEqual([])
+    // b answers everything in time; a doesn't.
+    for (const r of first) if (r.peerId === 'b') s.onReceived('b', r.index, CHUNK, NOW + 100)
+    const cancels = s.expire(NOW + 30_000) // past any limit
+    expect(cancels.map((c) => c.peerId)).toEqual(Array(8).fill('a'))
+    expect(cancels.every((c) => c.type === 'CANCEL')).toBe(true)
+    expect(a.outstandingCount).toBe(0)
+    expect(s.pipelineDepth('a', NOW + 30_000)).toBeLessThanOrEqual(4)
+
+    // The timed-out chunks go to b first; a gets them again only after retryMs.
+    const timedOut = new Set(cancels.map((c) => c.index))
+    const again = s.schedule(NOW + 30_000, all)
+    expect(again.filter((r) => r.peerId === 'a' && timedOut.has(r.index))).toEqual([])
+    expect(again.some((r) => r.peerId === 'b' && timedOut.has(r.index))).toBe(true)
+  })
+
+  it('uses initialTimeoutMs for a peer that has sent nothing, and raises a lowered cap as chunks arrive', () => {
+    const { s, states } = setup(40, { a: 'all' }, { minPipeline: 2, maxPipeline: 4, initialTimeoutMs: 5000 })
+    expect(s.requestTimeout('a', NOW)).toBe(5000)
+    const reqs = s.schedule(NOW, all)
+    expect(reqs).toHaveLength(2)
+    expect(s.expire(NOW + 5000)).toHaveLength(2)
+    expect(s.pipelineDepth('a', NOW + 5000)).toBe(2)
+    const a = states.get('a')!
+    // Fast chunks would allow 4, but the cap (2) only rises by one per chunk.
+    for (const t of [1, 2]) {
+      const [r] = s.schedule(NOW + 5000 + t, all)
+      s.onReceived('a', r.index, 10 * CHUNK, NOW + 5000 + t)
+    }
+    expect(a.throughput(NOW + 5003)).toBeGreaterThan(4 * CHUNK)
+    expect(s.pipelineDepth('a', NOW + 5003)).toBe(4)
+  })
+
+  it('says to stop using a peer once it has sent maxCorrupt bad chunks', () => {
+    const { s } = setup(10, { a: 'all' }, { maxCorrupt: 3, minPipeline: 4, maxPipeline: 4 })
+    const reqs = s.schedule(NOW, all)
+    expect(reqs.map((r) => s.onCorrupt('a', r.index))).toEqual([false, false, true, true])
+  })
+
+  it('counts the chunks nobody connected can give us', () => {
+    // 3 chunks: a holds 0 and 1 but we only have chunk 0's hash; nobody holds 2.
+    const { s, have } = setup(3, { S: 'all', a: [0, 1] })
+    const hashOf0 = (i: number) => i === 0
+    expect(s.unrecoverable(hashOf0)).toBe(0) // the broadcaster has everything
+    s.removePeer('S')
+    expect(s.unrecoverable(hashOf0)).toBe(2)
+    expect(s.unrecoverable(all)).toBe(1)
+    have.set(2)
+    expect(s.unrecoverable(all)).toBe(0)
   })
 
   it('enters endgame and cancels the other requests once a copy arrives', () => {

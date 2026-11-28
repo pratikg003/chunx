@@ -1,5 +1,33 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
+import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test'
+
+/**
+ * `n` members in one session, each in its own browser context (downloads
+ * instead of a save picker), all connected to each other. Page 0 created it.
+ * Close the contexts when done.
+ */
+export async function openSession(browser: Browser, n: number): Promise<{ contexts: BrowserContext[]; pages: Page[] }> {
+    const contexts: BrowserContext[] = []
+    const pages: Page[] = []
+    for (let i = 0; i < n; i++) {
+        const ctx = await browser.newContext()
+        await ctx.addInitScript(removeSavePicker)
+        contexts.push(ctx)
+        pages.push(await ctx.newPage())
+    }
+    const [creator, ...others] = pages
+    await creator.goto('/')
+    await creator.getByRole('button', { name: 'Create session' }).click()
+    await creator.waitForURL(/\/session\/\w{5}\?role=initiator/)
+    const code = new URL(creator.url()).pathname.split('/').pop()!
+    for (const page of others) await page.goto(`/session/${code}?role=answerer`)
+    // Full mesh: everyone sees the others as connected.
+    for (const page of pages) {
+        await expect(page.locator('[data-testid=peer-row][data-state=connected]')).toHaveCount(n - 1, { timeout: 20_000 })
+    }
+    return { contexts, pages }
+}
 
 /** Deterministic pseudo-random bytes (mulberry32), so failures are reproducible. */
 export function seededBytes(size: number, seed: number): Buffer {

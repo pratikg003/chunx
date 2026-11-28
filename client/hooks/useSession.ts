@@ -45,6 +45,7 @@ export function useSession(code: string | undefined) {
     const manager = createPeerManager(signaling)
     const broadcast = new BroadcastSession({
       sendSignal: (msg) => signaling.send(msg),
+      dropPeer: (peerId, reason) => manager.drop(peerId, reason),
       autoDownload: savePicker() === null,
     })
     broadcastRef.current = broadcast

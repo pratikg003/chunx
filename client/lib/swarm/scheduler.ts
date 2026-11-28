@@ -2,22 +2,30 @@
 // SCHEDULER
 //
 // Decides which chunks a receiver requests, and from whom. Event-driven: the
-// caller runs schedule() after every BITFIELD, HAVE, DONE, PIECE or REJECT
-// and after a peer is added or removed, and sends the actions it returns.
+// caller runs schedule() after every BITFIELD, HAVE, DONE, PIECE or REJECT,
+// after a peer is added or removed, and on a regular tick (with expire()),
+// and sends the actions it returns.
 //
 // - Rarest first: chunks held by the fewest connected peers go first, in
 //   random order within a rarity level. Until we hold `randomFirst` chunks,
 //   picks ignore rarity, so peers don't all start on the same chunks.
 // - Pipeline: each peer gets enough open requests to cover `pipelineMs` at
-//   its measured throughput, at least minPipeline and at most maxPipeline.
+//   its measured throughput, at least minPipeline and at most maxPipeline
+//   (or its cap, lowered by timeouts).
 // - Peer choice: other receivers before the broadcaster (to keep its upload
 //   low), then the lowest (open requests + 1) / throughput, ties at random.
 // - Hashes: a chunk is asked of a non-broadcaster peer only once we hold its
 //   hash (`canVerify`), so it can be checked the moment it arrives. The
 //   broadcaster sends HASHES ahead of its own chunks on the same channel.
-// - A (peer, chunk) pair is requested at most once. Exceptions: a chunk the
-//   verifier dropped (onDropped), and REJECTs, which are forgotten when any
+// - A (peer, chunk) pair is asked at most once while open or answered.
+//   Exceptions: a chunk the verifier dropped (onDropped) may be asked again
+//   at once; a REJECTed or timed-out pair after retryMs, or at once when any
 //   peer leaves (the peer that got a seeded chunk may be the one that left).
+// - Timeouts: expire() cancels requests a peer hasn't answered in time. The
+//   limit scales with how fast that peer has been sending. A timeout halves
+//   the peer's pipeline cap; each chunk it delivers raises the cap by one.
+// - Bad chunks: onCorrupt() says when a peer has sent maxCorrupt of them,
+//   so the caller can stop using it.
 // - Endgame: once the chunks we still miss are no more than our open
 //   requests, each is also asked of other holders. The first verified copy
 //   cancels the rest (onReceived returns the CANCELs).
@@ -42,31 +50,64 @@ export interface SchedulerAction {
   index: number
 }
 
-export interface SchedulerOptions {
+export interface SchedulerTuning {
+  minPipeline: number
+  maxPipeline: number
+  /** How much of a peer's throughput to keep requested ahead. */
+  pipelineMs: number
+  /** Pick at random, ignoring rarity, until we hold this many chunks. */
+  randomFirst: number
+  /** Bad chunks from one peer before onCorrupt() says to stop using it. */
+  maxCorrupt: number
+  /** A REJECTed or timed-out pair may be asked again after this long. */
+  retryMs: number
+  /**
+   * Request timeout: timeoutFactor × the time the peer's open requests
+   * should take at its throughput, within [minTimeoutMs, maxTimeoutMs].
+   */
+  timeoutFactor: number
+  minTimeoutMs: number
+  maxTimeoutMs: number
+  /** Request timeout for a peer that has sent us nothing recently. */
+  initialTimeoutMs: number
+}
+
+export const SCHEDULER_DEFAULTS: SchedulerTuning = {
+  minPipeline: 2,
+  maxPipeline: 32,
+  pipelineMs: 1000,
+  randomFirst: 4,
+  maxCorrupt: 3,
+  retryMs: 2000,
+  timeoutFactor: 4,
+  minTimeoutMs: 3000,
+  maxTimeoutMs: 30_000,
+  initialTimeoutMs: 10_000,
+}
+
+export interface SchedulerOptions extends Partial<SchedulerTuning> {
   chunkCount: number
   chunkSize: number
   /** peerId of the broadcaster. */
   senderId: string
   /** Floats in [0, 1). Pass a seeded one (createRng) for deterministic runs. */
   random?: () => number
-  minPipeline?: number
-  maxPipeline?: number
-  /** How much of a peer's throughput to keep requested ahead. */
-  pipelineMs?: number
-  /** Pick at random, ignoring rarity, until we hold this many chunks. */
-  randomFirst?: number
 }
 
 /** Per (peer, chunk) pair: never asked. */
 const NEVER = 0
 /** Requested: outstanding, answered, cancelled or corrupt. Never again. */
 const ASKED = 1
-/** REJECTed. May be asked again after a peer leaves. */
-const REJECTED = 2
+/** REJECTed or timed out. Askable again after retryMs, or once a peer leaves. */
+const RETRY = 2
 
 interface Entry {
   state: RemotePeerState
   asked: Uint8Array
+  /** When each RETRY pair becomes askable. */
+  retryAt: Float64Array
+  /** Pipeline cap, lowered by timeouts. */
+  cap: number
 }
 
 /** A peer with room for more requests in this schedule() call. */
@@ -84,10 +125,7 @@ export class Scheduler {
   private readonly chunkSize: number
   private readonly senderId: string
   private readonly random: () => number
-  private readonly minPipeline: number
-  private readonly maxPipeline: number
-  private readonly pipelineMs: number
-  private readonly randomFirst: number
+  private readonly t: SchedulerTuning
 
   private readonly peers = new Map<string, Entry>()
   /** How many connected peers hold each chunk. */
@@ -95,6 +133,9 @@ export class Scheduler {
   /** How many of our requests for each chunk are outstanding. */
   private readonly requested: Uint16Array
   private outstanding = 0
+  /** RETRY pairs in the order they become askable (retryMs is fixed, so FIFO). */
+  private retries: { peerId: string; index: number; at: number }[] = []
+  private retryHead = 0
 
   constructor(have: ChunkSet, opts: SchedulerOptions) {
     this.have = have
@@ -102,10 +143,15 @@ export class Scheduler {
     this.chunkSize = opts.chunkSize
     this.senderId = opts.senderId
     this.random = opts.random ?? Math.random
-    this.minPipeline = Math.max(1, opts.minPipeline ?? 2)
-    this.maxPipeline = Math.max(this.minPipeline, opts.maxPipeline ?? 32)
-    this.pipelineMs = opts.pipelineMs ?? 1000
-    this.randomFirst = opts.randomFirst ?? 4
+    const t = { ...SCHEDULER_DEFAULTS }
+    for (const key of Object.keys(t) as (keyof SchedulerTuning)[]) {
+      const v = opts[key]
+      if (v !== undefined) t[key] = v
+    }
+    t.minPipeline = Math.max(1, t.minPipeline)
+    t.maxPipeline = Math.max(t.minPipeline, t.maxPipeline)
+    t.maxTimeoutMs = Math.max(t.minTimeoutMs, t.maxTimeoutMs)
+    this.t = t
     this.availability = new Uint16Array(this.chunkCount)
     this.requested = new Uint16Array(this.chunkCount)
   }
@@ -116,13 +162,19 @@ export class Scheduler {
   addPeer(state: RemotePeerState) {
     if (this.peers.has(state.peerId)) return
     if (state.chunkCount !== this.chunkCount) throw new RangeError('peer state has another chunk count')
-    this.peers.set(state.peerId, { state, asked: new Uint8Array(this.chunkCount) })
+    this.peers.set(state.peerId, {
+      state,
+      asked: new Uint8Array(this.chunkCount),
+      retryAt: new Float64Array(this.chunkCount),
+      cap: this.t.maxPipeline,
+    })
     for (let i = 0; i < this.chunkCount; i++) if (state.has(i)) this.availability[i]++
   }
 
   /**
    * Removes a peer. Returns the chunks we had requested from it, which are
-   * now unrequested, and forgets every other peer's REJECTs.
+   * now unrequested, and makes every other peer's REJECTed or timed-out
+   * pairs askable at once.
    */
   removePeer(peerId: string): number[] {
     const entry = this.peers.get(peerId)
@@ -133,7 +185,7 @@ export class Scheduler {
     for (let i = 0; i < this.chunkCount; i++) if (entry.state.has(i)) this.availability[i]--
     for (const other of this.peers.values()) {
       const { asked } = other
-      for (let i = 0; i < this.chunkCount; i++) if (asked[i] === REJECTED) asked[i] = NEVER
+      for (let i = 0; i < this.chunkCount; i++) if (asked[i] === RETRY) asked[i] = NEVER
     }
     return released
   }
@@ -186,14 +238,66 @@ export class Scheduler {
     return missing > 0 && missing <= this.outstanding
   }
 
-  /** How many open requests `peerId` should have, from its throughput. */
+  /** How many open requests `peerId` should have, from its throughput and cap. */
   pipelineDepth(peerId: string, now: number): number {
-    return this.depthFor(this.entry(peerId).state.throughput(now))
+    const entry = this.entry(peerId)
+    return this.depthFor(entry, entry.state.throughput(now))
   }
 
-  private depthFor(throughput: number): number {
-    const want = Math.ceil((throughput * this.pipelineMs) / 1000 / this.chunkSize)
-    return Math.min(this.maxPipeline, Math.max(this.minPipeline, want))
+  private depthFor(entry: Entry, throughput: number): number {
+    const want = Math.ceil((throughput * this.t.pipelineMs) / 1000 / this.chunkSize)
+    return Math.min(this.t.maxPipeline, Math.max(this.t.minPipeline, Math.min(entry.cap, want)))
+  }
+
+  /** How long a request to `peerId` may stay unanswered (see SchedulerTuning). */
+  requestTimeout(peerId: string, now: number): number {
+    return this.timeoutFor(this.entry(peerId), now)
+  }
+
+  private timeoutFor(entry: Entry, now: number): number {
+    const tput = entry.state.throughput(now)
+    if (tput <= 0) return this.t.initialTimeoutMs
+    const expected = (entry.state.outstandingCount * this.chunkSize * 1000) / tput
+    return Math.min(this.t.maxTimeoutMs, Math.max(this.t.minTimeoutMs, this.t.timeoutFactor * expected))
+  }
+
+  /**
+   * Cancels every request that has waited longer than its peer's timeout.
+   * Each such pair is askable again after retryMs (another holder is
+   * usually asked first), and the peer's pipeline cap is halved. Returns
+   * the CANCELs to send.
+   */
+  expire(now: number): SchedulerAction[] {
+    const cancels: SchedulerAction[] = []
+    for (const [peerId, entry] of this.peers) {
+      if (entry.state.outstandingCount === 0) continue
+      const expired = entry.state.expiredRequests(now, this.timeoutFor(entry, now))
+      if (expired.length === 0) continue
+      const depth = this.depthFor(entry, entry.state.throughput(now))
+      for (const index of expired) {
+        entry.state.cancelRequest(index)
+        this.release(index)
+        this.markRetry(peerId, entry, index, now)
+        cancels.push({ type: 'CANCEL', peerId, index })
+      }
+      entry.cap = Math.max(this.t.minPipeline, Math.floor(depth / 2))
+    }
+    return cancels
+  }
+
+  /**
+   * Missing chunks we can't get from anyone connected: nobody holds them,
+   * or only receivers do and we lack the hash to check them. Zero while the
+   * broadcaster is connected.
+   */
+  unrecoverable(canVerify: (index: number) => boolean): number {
+    const sender = this.peers.get(this.senderId)?.state
+    let n = 0
+    for (let i = 0; i < this.chunkCount; i++) {
+      if (this.have.has(i)) continue
+      if (this.availability[i] === 0 || (!canVerify(i) && !sender?.has(i))) n++
+    }
+    return n
   }
 
   /**
@@ -202,13 +306,14 @@ export class Scheduler {
    */
   schedule(now: number, canVerify: (index: number) => boolean): SchedulerAction[] {
     const actions: SchedulerAction[] = []
+    this.releaseRetries(now)
     if (this.have.count >= this.chunkCount || this.peers.size === 0) return actions
 
     const slots: Slot[] = []
     let totalFree = 0
     for (const [peerId, entry] of this.peers) {
       const tput = entry.state.throughput(now)
-      const free = this.depthFor(tput) - entry.state.outstandingCount
+      const free = this.depthFor(entry, tput) - entry.state.outstandingCount
       if (free <= 0) continue
       slots.push({ peerId, entry, isSender: peerId === this.senderId, tput, free })
       totalFree += free
@@ -275,6 +380,7 @@ export class Scheduler {
     if (entry) {
       if (entry.state.resolveRequest(index) !== undefined) this.release(index)
       entry.state.recordReceived(bytes, now)
+      if (entry.cap < this.t.maxPipeline) entry.cap++
     }
     const cancels: SchedulerAction[] = []
     for (const [peerId, other] of this.peers) {
@@ -286,15 +392,21 @@ export class Scheduler {
     return cancels
   }
 
-  /** REJECT from `from`. Not asked again unless some peer leaves. */
-  onRejected(from: string, index: number) {
+  /** REJECT from `from`. Askable again after retryMs, or once some peer leaves. */
+  onRejected(from: string, index: number, now: number) {
     const entry = this.answered(from, index)
-    if (entry) entry.asked[index] = REJECTED
+    if (entry) this.markRetry(from, entry, index, now)
   }
 
-  /** The chunk from `from` failed its hash check. Never asked of them again. */
-  onCorrupt(from: string, index: number) {
-    this.answered(from, index)?.state.recordCorrupt()
+  /**
+   * The chunk from `from` failed its hash check: never asked of them again.
+   * Returns true once they have sent maxCorrupt bad chunks: stop using them.
+   */
+  onCorrupt(from: string, index: number): boolean {
+    const entry = this.answered(from, index)
+    if (!entry) return false
+    entry.state.recordCorrupt()
+    return entry.state.corruptCount >= this.t.maxCorrupt
   }
 
   /** The verifier dropped the chunk unchecked. It may be asked of them again. */
@@ -323,12 +435,34 @@ export class Scheduler {
     this.outstanding--
   }
 
+  private markRetry(peerId: string, entry: Entry, index: number, now: number) {
+    const at = now + this.t.retryMs
+    entry.asked[index] = RETRY
+    entry.retryAt[index] = at
+    this.retries.push({ peerId, index, at })
+  }
+
+  /** RETRY pairs whose wait is over become askable. */
+  private releaseRetries(now: number) {
+    const q = this.retries
+    while (this.retryHead < q.length && q[this.retryHead].at <= now) {
+      const { peerId, index } = q[this.retryHead++]
+      const entry = this.peers.get(peerId)
+      // Skip pairs a peer leaving already released, or that were marked again later.
+      if (entry && entry.asked[index] === RETRY && entry.retryAt[index] <= now) entry.asked[index] = NEVER
+    }
+    if (this.retryHead > 1024 && this.retryHead * 2 > q.length) {
+      this.retries = q.slice(this.retryHead)
+      this.retryHead = 0
+    }
+  }
+
   /**
    * Missing, unrequested chunks that some peer with a free slot may be asked
    * for, grouped by rarity, rarest first.
    */
   private wantedBuckets(slots: Slot[], canVerify: (index: number) => boolean): number[][] {
-    const merge = this.have.count < this.randomFirst
+    const merge = this.have.count < this.t.randomFirst
     const buckets: number[][] = []
     for (let i = 0; i < this.chunkCount; i++) {
       const avail = this.availability[i]

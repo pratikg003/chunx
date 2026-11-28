@@ -28,7 +28,8 @@ interface Props {
 export function BroadcastPanel({ view, sendDisabled, canSave, onFile, onCancel, onDecline, onSave }: Props) {
   const t = view.transfer
   const ownBusy = t?.role === 'send' && (t.phase === 'claiming' || t.phase === 'sending')
-  const receiving = t?.role === 'receive' && (t.phase === 'preparing' || t.phase === 'receiving')
+  // Finishing without the sender keeps serving the others, even once complete.
+  const receiving = t?.role === 'receive' && (t.phase === 'preparing' || t.phase === 'receiving' || (t.orphaned && t.phase === 'complete'))
   const otherHolder = view.lockHolder && view.lockHolder !== view.selfId ? view.lockHolder : view.denied
 
   return (
@@ -117,6 +118,11 @@ function ReceiveCard({ t, canSave, onDecline, onSave }: { t: ReceiveView; canSav
   )
   const notes = (
     <>
+      {t.orphaned && (t.phase === 'receiving' || t.phase === 'complete') && (
+        <p className="mt-2 text-xs text-amber-400" data-testid="sender-left">
+          {peerName(t.senderId)} left{t.phase === 'receiving' ? '; finishing with the other receivers.' : ' before the end; the file was finished with the other receivers.'}
+        </p>
+      )}
       {t.memoryWarning && (
         <p className="mt-2 text-xs text-amber-400">This browser keeps the file in memory while it arrives; large files may slow it down.</p>
       )}
@@ -161,7 +167,12 @@ function ReceiveCard({ t, canSave, onDecline, onSave }: { t: ReceiveView; canSav
         </>
       )
     case 'ended':
-      return <Result ok={false}>The broadcast of {t.fileName} ended before it arrived</Result>
+      return (
+        <Result ok={false}>
+          The broadcast of {t.fileName} ended before it arrived
+          {t.error && <span className="block mt-2 text-sm font-normal text-red-300">{t.error}</span>}
+        </Result>
+      )
     case 'declined':
       return <Result ok={false}>You declined {t.fileName}</Result>
     case 'failed':

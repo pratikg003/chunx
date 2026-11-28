@@ -1,5 +1,6 @@
 import type { ChunkStore, ChunkStoreMeta } from '../chunkStore/types'
 import type { SwarmChannel } from './channel'
+import type { SchedulerTuning } from './scheduler'
 
 /** Counters for one broadcast, as seen by one member. */
 export interface BroadcastStats {
@@ -16,16 +17,36 @@ export interface BroadcastStats {
   corrupt: number
   /** REJECTs we sent. */
   rejectsSent: number
+  /** Requests we cancelled because they timed out. */
+  timeouts: number
+  /** Broadcaster: chunks that at least one receiver still in the broadcast holds. */
+  covered: number
+  /** Peers we disconnected for sending bad chunks. */
+  droppedPeers: string[]
 }
 
 export function newStats(transferId: string, senderId: string): BroadcastStats {
-  return { transferId, senderId, piecesSent: {}, piecesReceived: {}, bytesSent: 0, corrupt: 0, rejectsSent: 0 }
+  return {
+    transferId, senderId, piecesSent: {}, piecesReceived: {}, bytesSent: 0, corrupt: 0, rejectsSent: 0,
+    timeouts: 0, covered: 0, droppedPeers: [],
+  }
 }
 
 export function countSent(stats: BroadcastStats, peerId: string, bytes: number) {
   stats.piecesSent[peerId] = (stats.piecesSent[peerId] ?? 0) + 1
   stats.bytesSent += bytes
 }
+
+/** Timing and limits of a run. Tests shrink them. */
+export interface RunTuning {
+  /** How often a receiver checks request timeouts and whether it can still finish. */
+  tickMs: number
+  /** With the broadcaster gone: give up once some chunk has been unrecoverable this long. */
+  settleMs: number
+  scheduler: Partial<SchedulerTuning>
+}
+
+export const RUN_DEFAULTS: RunTuning = { tickMs: 500, settleMs: 3000, scheduler: {} }
 
 /** What BroadcastSession gives a SendRun or ReceiveRun. */
 export interface RunHost {
@@ -38,8 +59,13 @@ export interface RunHost {
   random: () => number
   sha256(bytes: Uint8Array): Promise<Uint8Array>
   createStore(meta: ChunkStoreMeta): Promise<ChunkStore>
+  /** Calls `fn` every `ms` until the returned function is called. */
+  every(ms: number, fn: () => void): () => void
+  /** Close the connection to a peer that misbehaved. */
+  dropPeer(peerId: string, reason: string): void
   /** No save picker here: export as a download as soon as the file is complete. */
   readonly autoDownload: boolean
+  readonly tuning: RunTuning
   readonly stats: BroadcastStats
   /** Something the view shows changed. */
   changed(): void

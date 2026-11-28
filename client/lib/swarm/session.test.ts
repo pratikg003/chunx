@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MemoryChunkStore } from '../chunkStore/memory'
 import type { ChunkStoreMeta, ExportHandle } from '../chunkStore/types'
 import { FrameType, HEADER_SIZE } from '../frame'
@@ -18,20 +18,26 @@ interface ChannelOpts {
   delayMs?: number
   /** Rewrites each frame before it is delivered. */
   tamper?: (frame: Uint8Array) => void
+  /** Frames it returns true for are swallowed (a peer that stops answering). */
+  swallow?: (frame: Uint8Array) => boolean
 }
 
 class FakeChannel implements SwarmChannel {
   bufferedAmount = 0
+  closed = false
   private drains = new Set<() => void>()
   constructor(private deliver: (msg: Wire) => void, private opts: ChannelOpts = {}) {}
 
   sendFrame(frame: ArrayBuffer) {
+    if (this.closed) return
     const copy = new Uint8Array(frame.slice(0))
+    if (this.opts.swallow?.(copy)) return
     this.opts.tamper?.(copy)
     this.later(() => this.deliver(copy.buffer))
   }
 
   sendControl(msg: DataChannelControlMessage) {
+    if (this.closed) return
     const json = JSON.stringify(msg)
     this.later(() => this.deliver(JSON.parse(json)))
   }
@@ -44,9 +50,14 @@ class FakeChannel implements SwarmChannel {
   }
 
   private later(fn: () => void) {
-    setTimeout(fn, this.opts.delayMs ?? 0)
+    setTimeout(() => {
+      if (!this.closed) fn()
+    }, this.opts.delayMs ?? 0)
   }
 }
+
+/** A PIECE frame (frame type CHUNK). */
+const isPiece = (frame: Uint8Array) => frame[1] === FrameType.CHUNK
 
 /** Flips the first payload byte of every PIECE. */
 const corruptPieces = (frame: Uint8Array) => {
@@ -76,6 +87,16 @@ class FakeLockServer {
     })
   }
 
+  /** `id`'s socket closed: like relay.ts, PEER_LEFT then (if it held the lock) the release. */
+  left(id: string) {
+    this.sessions.delete(id)
+    this.all({ type: 'PEER_LEFT', peerId: id })
+    if (this.holder === id) {
+      this.holder = null
+      this.all({ type: 'BROADCAST_STATE', holder: null })
+    }
+  }
+
   private send(to: string, msg: ServerMessage) {
     this.sessions.get(to)?.handleSignal(msg)
   }
@@ -83,6 +104,13 @@ class FakeLockServer {
   private all(msg: ServerMessage) {
     for (const id of this.sessions.keys()) this.send(id, msg)
   }
+}
+
+/** Short timeouts, so the churn tests run in well under a second. */
+const FAST = {
+  tickMs: 20,
+  settleMs: 200,
+  scheduler: { minTimeoutMs: 100, initialTimeoutMs: 300, maxTimeoutMs: 500, retryMs: 50 },
 }
 
 function fakeHandle() {
@@ -99,32 +127,84 @@ function fakeHandle() {
   return { handle, written }
 }
 
-/** `n` members, every pair connected. Member 0 is usually the sender. */
-function network(n: number, channelOpts: (from: string, to: string) => ChannelOpts = () => ({})) {
+/** Every session of the current test, destroyed afterwards (their ticks are intervals). */
+const live: BroadcastSession[] = []
+afterEach(() => {
+  for (const s of live.splice(0)) s.destroy()
+})
+
+interface NetworkOpts {
+  /** Members that aren't in the session yet; join() adds them. */
+  late?: string[]
+  tuning?: typeof FAST
+}
+
+/**
+ * `n` members, every pair connected. Member 0 is usually the sender.
+ * A member that drops a peer (bad chunks) closes the channel both ways.
+ */
+function network(n: number, channelOpts: (from: string, to: string) => ChannelOpts = () => ({}), netOpts: NetworkOpts = {}) {
   const lock = new FakeLockServer()
   const ids = Array.from({ length: n }, (_, i) => `p${i}`)
   const stores = new Map<string, MemoryChunkStore[]>(ids.map((id) => [id, []]))
-  const sessions = ids.map((id, i) => {
-    const session = new BroadcastSession({
+  const channels = new Map<string, FakeChannel>()
+  const drops: [string, string][] = []
+  const present = new Set<string>()
+  const index = (id: string) => ids.indexOf(id)
+
+  const sessions: BroadcastSession[] = ids.map((id, i) =>
+    new BroadcastSession({
       sendSignal: (msg) => lock.handle(id, msg),
       createStore: async (meta: ChunkStoreMeta) => {
         const store = new MemoryChunkStore(meta)
         stores.get(id)!.push(store)
         return store
       },
+      dropPeer: (peerId) => {
+        drops.push([id, peerId])
+        disconnect(id, peerId)
+      },
       autoDownload: false,
       random: createRng(100 + i),
-    })
-    lock.sessions.set(id, session)
-    session.handleSignal({ type: 'JOINED', peerId: id, peers: [], broadcastHolder: null })
-    return session
-  })
-  for (const [a, from] of ids.entries()) {
-    for (const [b, to] of ids.entries()) {
-      if (a !== b) sessions[a].addPeer(to, new FakeChannel((msg) => sessions[b].handleMessage(from, msg), channelOpts(from, to)))
+      tuning: netOpts.tuning ?? FAST,
+    }),
+  )
+
+  const connect = (from: string, to: string) => {
+    const ch = new FakeChannel((msg) => sessions[index(to)].handleMessage(from, msg), channelOpts(from, to))
+    channels.set(`${from}>${to}`, ch)
+    sessions[index(from)].addPeer(to, ch)
+  }
+  /** The channel between a and b closes, both ways. */
+  function disconnect(a: string, b: string) {
+    for (const key of [`${a}>${b}`, `${b}>${a}`]) {
+      const ch = channels.get(key)
+      if (ch) ch.closed = true
+    }
+    sessions[index(a)].removePeer(b)
+    sessions[index(b)].removePeer(a)
+  }
+  const join = (id: string) => {
+    present.add(id)
+    lock.sessions.set(id, sessions[index(id)])
+    sessions[index(id)].handleSignal({ type: 'JOINED', peerId: id, peers: [], broadcastHolder: lock.holder })
+    for (const other of present) {
+      if (other === id) continue
+      connect(id, other)
+      connect(other, id)
     }
   }
-  return { lock, ids, sessions, stores }
+  /** `id` closes its page: every channel goes, then the server tells the rest. */
+  const leave = (id: string) => {
+    sessions[index(id)].destroy()
+    present.delete(id)
+    for (const other of present) disconnect(id, other)
+    lock.left(id)
+  }
+
+  for (const id of ids) if (!netOpts.late?.includes(id)) join(id)
+  live.push(...sessions)
+  return { lock, ids, sessions, stores, drops, join, leave, disconnect }
 }
 
 function seededFile(size: number, name = 'payload.bin'): { file: File; bytes: Uint8Array } {
@@ -149,8 +229,9 @@ async function saveAll(receivers: BroadcastSession[]) {
   )
 }
 
-async function bytesOf(blob: Blob) {
-  return new Uint8Array(await blob.arrayBuffer())
+/** Compares a saved file with the original (toEqual on megabytes blocks for seconds). */
+async function sameBytes(blob: Blob, bytes: Uint8Array) {
+  return Buffer.from(await blob.arrayBuffer()).equals(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
 }
 
 const WAIT = { timeout: 5000 }
@@ -180,7 +261,7 @@ describe('BroadcastSession', () => {
     for (const [i, r] of receivers.entries()) {
       expect(receiveView(r)).toMatchObject({ phase: 'complete', saved: true, progress: 1, senderId: 'p0', peers: 3 })
       expect(handles[i].written).toHaveLength(1)
-      expect(await bytesOf(handles[i].written[0])).toEqual(bytes)
+      expect(await sameBytes(handles[i].written[0], bytes)).toBe(true)
       // Released once the broadcast ended.
       await vi.waitFor(() => expect(stores.get(`p${i + 1}`)![0].isComplete()).toBe(false))
     }
@@ -204,24 +285,176 @@ describe('BroadcastSession', () => {
       const [h] = await saveAll([sessions[1]])
       await vi.waitFor(() => expect(sendView(sessions[0]).phase).toBe('sent'), WAIT)
       await vi.waitFor(() => expect(receiveView(sessions[1]).saved).toBe(true))
-      expect(await bytesOf(h.written[0])).toEqual(bytes)
+      expect(await sameBytes(h.written[0], bytes)).toBe(true)
       await vi.waitFor(() => expect(lock.holder).toBeNull())
     }
   })
 
-  it('detects chunks a receiver changed before passing them on, and never stores them', async () => {
-    const { sessions } = network(4, (from) => (from === 'p1' ? { tamper: corruptPieces } : {}))
-    const [sender, , ...victims] = sessions
-    const { file, bytes } = seededFile(24 * CHUNK_SIZE)
+  it('drops a receiver that changes the chunks it passes on; everyone still gets the real file', async () => {
+    const { lock, sessions, drops } = network(4, (from) => (from === 'p1' ? { tamper: corruptPieces } : {}))
+    const [sender, tamperer, ...victims] = sessions
+    const { file, bytes } = seededFile(48 * CHUNK_SIZE)
     sender.startBroadcast(file)
     const handles = await saveAll(sessions.slice(1))
 
-    await vi.waitFor(() => expect(victims.reduce((n, v) => n + v.stats!.corrupt, 0)).toBeGreaterThan(0), WAIT)
-    await new Promise((r) => setTimeout(r, 200))
-    // A victim may not finish yet (2.7 handles a misbehaving peer), but
-    // whatever it saved is the real file.
-    for (const h of handles) for (const blob of h.written) expect(await bytesOf(blob)).toEqual(bytes)
-    expect(sessions[1].stats!.corrupt).toBe(0)
+    await vi.waitFor(() => expect(sendView(sender).phase).toBe('sent'), WAIT)
+    expect(sendView(sender)).toMatchObject({ receivers: 3, done: 3, left: 0 })
+    await vi.waitFor(() => expect(lock.holder).toBeNull())
+    // Each victim gave up on p1 after 3 bad chunks, and stored none of them.
+    expect(drops.sort()).toEqual([['p2', 'p1'], ['p3', 'p1']])
+    for (const v of victims) {
+      expect(v.stats!.corrupt).toBeGreaterThanOrEqual(3) // plus any still being hashed at the drop
+      expect(v.stats!.droppedPeers).toEqual(['p1'])
+    }
+    for (const h of handles) expect(await sameBytes(h.written[0], bytes)).toBe(true)
+    expect(tamperer.stats!.corrupt).toBe(0)
+  })
+
+  it('the others finish when a receiver leaves mid-broadcast', async () => {
+    // Slow links between receivers keep the broadcast running long enough.
+    const { lock, sessions, leave } = network(4, (from, to) => (from !== 'p0' && to !== 'p0' ? { delayMs: 5 } : {}))
+    const [sender, a, quitter, c] = sessions
+    const { file, bytes } = seededFile(40 * CHUNK_SIZE)
+    let progressAtLeave = -1
+    quitter.onChange((v) => {
+      if (progressAtLeave < 0 && v.transfer?.role === 'receive' && v.transfer.progress >= 0.3) {
+        progressAtLeave = v.transfer.progress
+        queueMicrotask(() => leave('p2'))
+      }
+    })
+    sender.startBroadcast(file)
+    const handles = await saveAll([a, c])
+
+    await vi.waitFor(() => expect(sendView(sender).phase).toBe('sent'), WAIT)
+    expect(progressAtLeave).toBeLessThan(1)
+    expect(sendView(sender)).toMatchObject({ receivers: 3, done: 2, left: 1 })
+    await vi.waitFor(() => expect(lock.holder).toBeNull())
+    for (const h of handles) expect(await sameBytes(h.written[0], bytes)).toBe(true)
+  })
+
+  it('receivers finish without the sender once every chunk exists among them', async () => {
+    const { lock, sessions, stores, leave } = network(4, (from, to) => (from !== 'p0' && to !== 'p0' ? { delayMs: 10 } : {}))
+    const [sender, ...receivers] = sessions
+    const { file, bytes } = seededFile(48 * CHUNK_SIZE)
+    const chunkCount = 48
+    let progressAtLeave: number[] = []
+    sender.onChange(() => {
+      if (progressAtLeave.length === 0 && sender.stats?.covered === chunkCount) {
+        progressAtLeave = receivers.map((r) => receiveView(r).progress)
+        queueMicrotask(() => leave('p0'))
+      }
+    })
+    sender.startBroadcast(file)
+    const handles = await saveAll(receivers)
+
+    await vi.waitFor(() => expect(progressAtLeave).toHaveLength(3), WAIT)
+    // The sender really left before they were done.
+    expect(progressAtLeave.some((p) => p < 1)).toBe(true)
+    await vi.waitFor(() => expect(lock.holder).toBeNull())
+    for (const [i, r] of receivers.entries()) {
+      await vi.waitFor(() => expect(receiveView(r)).toMatchObject({ phase: 'complete', saved: true, orphaned: true }), WAIT)
+      expect(await sameBytes(handles[i].written[0], bytes)).toBe(true)
+    }
+    // Once everyone is complete they stop serving and release their stores.
+    for (const id of ['p1', 'p2', 'p3']) await vi.waitFor(() => expect(stores.get(id)![0].isComplete()).toBe(false), WAIT)
+  })
+
+  it('receivers give up with a clear error when the sender leaves before every chunk is out', async () => {
+    const { sessions, leave } = network(3, (from) => (from === 'p0' ? { delayMs: 5 } : {}))
+    const [sender, ...receivers] = sessions
+    const { file } = seededFile(64 * CHUNK_SIZE)
+    let left = false
+    sender.onChange(() => {
+      const sent = Object.values(sender.stats?.piecesSent ?? {}).reduce((n, x) => n + x, 0)
+      if (!left && sent >= 4) {
+        left = true
+        queueMicrotask(() => leave('p0'))
+      }
+    })
+    sender.startBroadcast(file)
+    await saveAll(receivers)
+
+    for (const r of receivers) {
+      await vi.waitFor(() => expect(receiveView(r).phase).toBe('ended'), WAIT)
+      expect(receiveView(r).error).toMatch(/^The sender left before every chunk reached the group: \d+ of 64 chunks .* can't be finished$/)
+    }
+  })
+
+  it('a peer that connects mid-broadcast joins it and finishes', async () => {
+    const { sessions, join } = network(4, (from, to) => (from !== 'p0' && to !== 'p0' ? { delayMs: 5 } : {}), { late: ['p3'] })
+    const [sender, a, b, late] = sessions
+    const { file, bytes } = seededFile(40 * CHUNK_SIZE)
+    let joinedAt = -1
+    a.onChange((v) => {
+      if (joinedAt < 0 && v.transfer?.role === 'receive' && v.transfer.progress >= 0.3) {
+        joinedAt = v.transfer.progress
+        queueMicrotask(() => join('p3'))
+      }
+    })
+    sender.startBroadcast(file)
+    const handles = await saveAll([a, b, late])
+
+    await vi.waitFor(() => expect(sendView(sender).phase).toBe('sent'), WAIT)
+    expect(joinedAt).toBeLessThan(1)
+    expect(sendView(sender)).toMatchObject({ receivers: 3, done: 3, left: 0 })
+    expect(receiveView(late)).toMatchObject({ phase: 'complete', saved: true, peers: 3 })
+    for (const h of handles) expect(await sameBytes(h.written[0], bytes)).toBe(true)
+    // It also traded with the other receivers, not only the sender.
+    const { piecesReceived } = late.stats!
+    expect(Object.keys(piecesReceived).some((p) => p !== 'p0')).toBe(true)
+  })
+
+  it('times out requests to a peer that stops sending chunks, and gets them elsewhere', async () => {
+    // p1 receives fine but never delivers a PIECE to anyone.
+    const tuning = { ...FAST, scheduler: { ...FAST.scheduler, minTimeoutMs: 20, initialTimeoutMs: 40, maxTimeoutMs: 80 } }
+    const { sessions } = network(4, (from) => (from === 'p1' ? { swallow: isPiece } : { delayMs: 2 }), { tuning })
+    const [sender, , ...others] = sessions
+    const { file, bytes } = seededFile(32 * CHUNK_SIZE)
+    sender.startBroadcast(file)
+    const handles = await saveAll(sessions.slice(1))
+
+    await vi.waitFor(() => expect(sendView(sender).phase).toBe('sent'), WAIT)
+    expect(others.reduce((n, s) => n + s.stats!.timeouts, 0)).toBeGreaterThan(0)
+    for (const h of handles) expect(await sameBytes(h.written[0], bytes)).toBe(true)
+  })
+
+  it('turns away a peer that arrives after the sender left, and answers its broadcast with LEAVE', async () => {
+    const { lock, sessions, leave, join } = network(
+      4,
+      (from, to) => (from !== 'p0' && to !== 'p0' ? { delayMs: 20 } : {}),
+      { late: ['p3'] },
+    )
+    const [sender, a, b, newcomer] = sessions
+    const { file, bytes } = seededFile(32 * CHUNK_SIZE)
+    let gone = false
+    sender.onChange(() => {
+      if (!gone && sender.stats?.covered === 32) {
+        gone = true
+        queueMicrotask(() => {
+          leave('p0')
+          join('p3')
+        })
+      }
+    })
+    sender.startBroadcast(file)
+    const handles = await saveAll([a, b])
+    await vi.waitFor(() => expect(gone && receiveView(a).orphaned && receiveView(b).orphaned).toBe(true), WAIT)
+
+    // Nobody sends the newcomer the old broadcast.
+    expect(transfer(newcomer)).toBeNull()
+    // a can't start a broadcast while the others may still need its chunks.
+    a.startBroadcast(seededFile(10, 'mine.bin').file)
+    expect(receiveView(a).fileName).toBe('payload.bin')
+    // The newcomer can (the lock is free), but a and b are busy: they LEAVE it.
+    newcomer.startBroadcast(seededFile(CHUNK_SIZE, 'new.bin').file)
+    await vi.waitFor(() => expect(sendView(newcomer)).toMatchObject({ phase: 'sent', receivers: 2, done: 0, left: 2 }), WAIT)
+    await vi.waitFor(() => expect(lock.holder).toBeNull())
+
+    // ...and still finish the first one.
+    for (const [i, r] of [a, b].entries()) {
+      await vi.waitFor(() => expect(receiveView(r)).toMatchObject({ phase: 'complete', saved: true }), WAIT)
+      expect(await sameBytes(handles[i].written[0], bytes)).toBe(true)
+    }
   })
 
   it('denies a second broadcaster, who then receives the first broadcast', async () => {
@@ -245,16 +478,21 @@ describe('BroadcastSession', () => {
     const { lock, sessions, stores } = network(4)
     const [sender, a, decliner, c] = sessions
     const { file, bytes } = seededFile(16 * CHUNK_SIZE)
+    // Decline the moment the run starts (the fake network could finish first).
+    const off = decliner.onChange((v) => {
+      if (v.transfer?.role === 'receive') {
+        off()
+        decliner.decline()
+      }
+    })
     sender.startBroadcast(file)
-    await vi.waitFor(() => expect(transfer(decliner)?.role).toBe('receive'))
-    decliner.decline()
-    expect(receiveView(decliner).phase).toBe('declined')
+    await vi.waitFor(() => expect(receiveView(decliner)?.phase).toBe('declined'))
     const handles = await saveAll([a, c])
 
     await vi.waitFor(() => expect(sendView(sender).phase).toBe('sent'), WAIT)
     expect(sendView(sender)).toMatchObject({ receivers: 3, done: 2, left: 1 })
     await vi.waitFor(() => expect(lock.holder).toBeNull())
-    for (const h of handles) expect(await bytesOf(h.written[0])).toEqual(bytes)
+    for (const h of handles) expect(await sameBytes(h.written[0], bytes)).toBe(true)
     for (const s of stores.get('p2')!) expect(s.isComplete()).toBe(false)
   })
 
@@ -280,7 +518,7 @@ describe('BroadcastSession', () => {
     const handles = await saveAll(sessions.slice(1))
     await vi.waitFor(() => expect(sendView(sessions[0]).phase).toBe('sent'), WAIT)
     expect(receiveView(sessions[1]).peers).toBe(2)
-    expect(await bytesOf(handles[0].written[0])).toEqual(bytes)
+    expect(await sameBytes(handles[0].written[0], bytes)).toBe(true)
   })
 
   it('fails the send when nobody is connected', async () => {

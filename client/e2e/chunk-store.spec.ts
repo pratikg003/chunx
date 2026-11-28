@@ -105,7 +105,14 @@ test('OPFS store: out-of-order puts, bitfield, read-back and export to a handle'
 
         const root = await navigator.storage.getDirectory()
         const target = await root.getFileHandle('export-target.bin', { create: true })
-        await store.export({ kind: 'handle', handle: target })
+        // Reads issued while the first export seals the file still succeed
+        // (a finished receiver keeps serving peers while it saves).
+        const exporting = store.export({ kind: 'handle', handle: target })
+        const during = await Promise.allSettled(Array.from({ length: meta.chunkCount }, (_, i) => store.get(i)))
+        await exporting
+        const readDuringExportOk = during.every(
+            (d, i) => d.status === 'fulfilled' && d.value.length === t.chunk(i, SIZE, CHUNK).length && d.value[0] === t.chunk(i, SIZE, CHUNK)[0],
+        )
         const out = new Uint8Array(await (await target.getFile()).arrayBuffer())
         let exportOk = out.length === SIZE
         for (let k = 0; exportOk && k < SIZE; k++) if (out[k] !== ((k * 7 + (k >> 8)) & 0xff)) exportOk = false
@@ -124,7 +131,7 @@ test('OPFS store: out-of-order puts, bitfield, read-back and export to a handle'
 
         return {
             kind: store.kind, id: store.id, dirsWhileOpen, bitfields, errors, readBackOk, complete,
-            exportOk, sealedReadOk, sealedPut, dirsSealed, afterAbort, dirsAfter: await t.storeDirs(),
+            exportOk, readDuringExportOk, sealedReadOk, sealedPut, dirsSealed, afterAbort, dirsAfter: await t.storeDirs(),
         }
     }, { SIZE, CHUNK })
 
@@ -137,6 +144,7 @@ test('OPFS store: out-of-order puts, bitfield, read-back and export to a handle'
     expect(r.readBackOk).toBe(true)
     expect(r.complete).toBe(true)
     expect(r.exportOk).toBe(true)
+    expect(r.readDuringExportOk).toBe(true)
     expect(r.sealedReadOk).toBe(true)
     expect(r.sealedPut).toBe('ChunkStoreError')
     expect(r.dirsSealed).toEqual([r.id])

@@ -1,6 +1,6 @@
 import { stat, writeFile } from 'node:fs/promises'
-import { test, expect, type BrowserContext, type Page } from '@playwright/test'
-import { removeSavePicker, seededBytes, sha256File } from './helpers'
+import { test, expect, type Page } from '@playwright/test'
+import { openSession, seededBytes, sha256File } from './helpers'
 
 // Roadmap 2.6: one member broadcasts to three others over the mesh. Every
 // receiver ends up with the exact file, receivers pass chunks to each other,
@@ -24,27 +24,9 @@ test('one sender broadcasts to three receivers, who trade chunks with each other
     await writeFile(payloadPath, seededBytes(size, 0xb10ad))
     const sentHash = await sha256File(payloadPath)
 
-    const contexts: BrowserContext[] = []
+    const { contexts, pages } = await openSession(browser, 4)
     try {
-        const pages: Page[] = []
-        for (let i = 0; i < 4; i++) {
-            const ctx = await browser.newContext()
-            await ctx.addInitScript(removeSavePicker)
-            contexts.push(ctx)
-            pages.push(await ctx.newPage())
-        }
         const [sender, ...receivers] = pages
-
-        await sender.goto('/')
-        await sender.getByRole('button', { name: 'Create session' }).click()
-        await sender.waitForURL(/\/session\/\w{5}\?role=initiator/)
-        const code = new URL(sender.url()).pathname.split('/').pop()!
-        for (const page of receivers) await page.goto(`/session/${code}?role=answerer`)
-
-        // Full mesh: everyone sees the other three as connected.
-        for (const page of pages) {
-            await expect(page.locator('[data-testid=peer-row][data-state=connected]')).toHaveCount(3)
-        }
 
         const downloads = receivers.map((page) => page.waitForEvent('download'))
         await sender.locator('input[type=file]').setInputFiles(payloadPath)

@@ -2,21 +2,30 @@
 // RECEIVE RUN (a receiver's side of one broadcast)
 //
 // Starts on a MANIFEST from the broadcaster: creates the ChunkStore, then
-// sends its BITFIELD to every connected peer. A peer joins this run's swarm
-// when its BITFIELD for the transfer arrives (the broadcaster is in from the
-// start). From then on:
+// sends its BITFIELD to every connected peer (and later to every peer whose
+// channel opens). A peer joins this run's swarm when its BITFIELD for the
+// transfer arrives (the broadcaster is in from the start); if we hold chunks
+// it hasn't seen announced, we answer with our own BITFIELD. From then on:
 //
-// - Scheduler decides what to REQUEST, re-run after every event.
+// - Scheduler decides what to REQUEST, re-run after every event and on a
+//   tick that also cancels requests that timed out.
 // - Each PIECE is hashed and checked by ChunkVerifier against the
 //   broadcaster's HASHES before it is stored, announced (HAVE) or served.
-//   A corrupt chunk is dropped and asked of another peer.
+//   A corrupt chunk is dropped and asked of another peer; a peer that sends
+//   maxCorrupt of them is dropped from the swarm and disconnected.
 // - Uploader/PieceServer answer other receivers' REQUESTs from the store.
 // - When every chunk is in: DONE to everyone, then export (a download right
 //   away, or to the handle the user picks). The run keeps serving until the
-//   broadcast ends (the lock is released), then releases the store once it
-//   has been exported.
+//   broadcast ends, then releases the store once it has been exported.
 //
-// LEAVE (decline, or a storage failure) tells every peer to drop us.
+// The broadcast ends when the lock is released, or on LEAVE from the
+// broadcaster (it cancelled). If the broadcaster's channel closes instead
+// (it left), the run carries on with the other receivers ("orphaned"): it
+// ignores the lock from then on, ends once it and every swarm peer are
+// complete, and gives up (LEAVE, with an error) if some missing chunk has had
+// no holder for settleMs.
+//
+// LEAVE (decline, a storage failure, or giving up) tells every peer to drop us.
 // ============================================================================
 
 import { Bitfield } from '../chunkStore/bitfield'
@@ -35,7 +44,7 @@ export type ReceivePhase =
   | 'receiving'
   /** Every chunk is in (and still served until the broadcast ends). */
   | 'complete'
-  /** The broadcast ended (cancelled, or the sender left) before the file was complete. */
+  /** The broadcast ended (cancelled, or the sender left too early) before the file was complete. */
   | 'ended'
   | 'declined'
   /** Storage failed. */
@@ -51,6 +60,8 @@ export class ReceiveRun {
   saved = false
   saving = false
   saveError: string | null = null
+  /** The broadcaster left; we are finishing with the other receivers. */
+  orphaned = false
 
   private store: ChunkStore | null = null
   private broadcastOver = false
@@ -60,7 +71,12 @@ export class ReceiveRun {
   private readonly peers = new Map<string, RemotePeerState>()
   private readonly gone = new Set<string>()
   private readonly inFlight = new Set<number>()
+  /** peerId → how many chunks we held when we last sent it our BITFIELD. */
+  private readonly bitfieldSent = new Map<string, number>()
   private queue: [string, SwarmMessage][] | null = []
+  private stopTick: (() => void) | null = null
+  /** Orphaned: since when some missing chunk has had no holder. */
+  private lostSince: number | undefined
   private readonly verifier: ChunkVerifier
   private readonly scheduler: Scheduler
   private readonly uploader: Uploader
@@ -74,7 +90,9 @@ export class ReceiveRun {
     const { chunkCount, chunkSize, transferId } = manifest
     this.have = new Bitfield(chunkCount)
     this.verifier = new ChunkVerifier({ chunkCount, senderId })
-    this.scheduler = new Scheduler(this.have, { chunkCount, chunkSize, senderId, random: host.random })
+    this.scheduler = new Scheduler(this.have, {
+      ...host.tuning.scheduler, chunkCount, chunkSize, senderId, random: host.random,
+    })
     this.uploader = new Uploader({ chunkCount, has: (i) => this.have.has(i), isBroadcaster: false })
     this.server = new PieceServer({
       transferId,
@@ -102,7 +120,7 @@ export class ReceiveRun {
     return chunkCount === 0 ? (this.phase === 'preparing' ? 0 : 1) : this.have.count / chunkCount
   }
 
-  /** Peers in this run's swarm, the broadcaster included. */
+  /** Peers in this run's swarm, the broadcaster included while it is here. */
   get peerCount(): number {
     return this.peers.size
   }
@@ -127,14 +145,15 @@ export class ReceiveRun {
     }
     this.store = store
     this.phase = 'receiving'
-    const bitfield = encodeSwarmMessage({ type: 'BITFIELD', transferId: this.transferId, bits: this.have.toBytes() })
-    for (const peerId of this.host.connectedPeers()) this.host.channel(peerId)?.sendFrame(bitfield)
+    for (const peerId of this.host.connectedPeers()) this.sendBitfield(peerId)
+    this.stopTick = this.host.every(this.host.tuning.tickMs, () => this.tick())
 
     const queued = this.queue ?? []
     this.queue = null
     for (const [from, msg] of queued) this.handleFrame(from, msg)
     if (this.have.isComplete()) this.complete()
     else this.schedule()
+    this.checkOrphaned()
     this.host.changed()
   }
 
@@ -153,6 +172,8 @@ export class ReceiveRun {
       // A receiver joins our swarm with its BITFIELD; it sends nothing before that.
       if (msg.type !== 'BITFIELD') return
       this.addPeer(from)
+      // It may have missed HAVEs we sent before it was in our swarm.
+      if (this.bitfieldSent.get(from) !== this.have.count) this.sendBitfield(from)
     }
 
     try {
@@ -165,6 +186,8 @@ export class ReceiveRun {
           break
         case 'DONE':
           this.scheduler.applyDone(from)
+          this.checkOrphaned()
+          if (!this.serving) return
           break
         case 'HASHES':
           for (const v of this.verifier.addHashes(from, msg.start, msg.hashes)) {
@@ -173,7 +196,7 @@ export class ReceiveRun {
           }
           break
         case 'REJECT':
-          this.scheduler.onRejected(from, msg.index)
+          this.scheduler.onRejected(from, msg.index, this.host.now())
           break
         case 'REQUEST':
           this.server.onRequest(from, msg.index)
@@ -193,19 +216,30 @@ export class ReceiveRun {
     this.host.changed()
   }
 
-  /** `peerId` sent LEAVE or its channel closed. */
+  /** A peer's channel opened while we run: offer it our BITFIELD. */
+  peerConnected(peerId: string) {
+    // Before init, init sends it. Without the broadcaster nobody can verify
+    // for a newcomer, so it is turned away (it never gets a MANIFEST).
+    if (!this.serving || this.queue || this.orphaned || this.gone.has(peerId)) return
+    this.sendBitfield(peerId)
+  }
+
+  /** LEAVE from `peerId`: from the broadcaster it means the broadcast was cancelled. */
+  peerLeft(peerId: string) {
+    if (peerId === this.senderId) this.end()
+    else this.peerGone(peerId)
+  }
+
+  /** `peerId`'s channel closed (or it sent LEAVE). */
   peerGone(peerId: string) {
     if (!this.serving) return
-    if (peerId === this.senderId) {
-      // 2.6: the broadcast ends with its sender (2.7 lets the others finish).
-      this.end()
-      return
+    if (peerId === this.senderId && !this.orphaned) {
+      console.warn('[SWARM] The broadcaster left; finishing with the other receivers')
+      this.orphaned = true
     }
-    this.gone.add(peerId)
-    if (!this.peers.delete(peerId)) return
-    this.scheduler.removePeer(peerId)
-    this.uploader.removePeer(peerId)
+    if (!this.removeFromSwarm(peerId)) return
     this.schedule()
+    this.checkOrphaned()
     this.host.changed()
   }
 
@@ -213,12 +247,10 @@ export class ReceiveRun {
     this.server.pump()
   }
 
-  /** The broadcast is over (lock released): stop serving, release what we can. */
+  /** The broadcast is over: stop serving, release what we can. */
   end() {
     if (!this.serving) return
-    this.broadcastOver = true
-    this.server.stop()
-    this.queue = null
+    this.stop()
     if (this.phase === 'complete') {
       if (this.saved) this.release()
     } else {
@@ -244,9 +276,7 @@ export class ReceiveRun {
 
   /** Leaving the session: stop and release the store, saved or not. */
   destroy() {
-    this.broadcastOver = true
-    this.server.stop()
-    this.queue = null
+    this.stop()
     this.release()
   }
 
@@ -257,6 +287,59 @@ export class ReceiveRun {
     this.peers.set(peerId, state)
     this.scheduler.addPeer(state)
     this.uploader.addPeer(state)
+  }
+
+  /** Forgets `peerId` for the rest of the run. Returns false if it wasn't in the swarm. */
+  private removeFromSwarm(peerId: string): boolean {
+    this.gone.add(peerId)
+    this.bitfieldSent.delete(peerId)
+    if (!this.peers.delete(peerId)) return false
+    this.scheduler.removePeer(peerId)
+    this.uploader.removePeer(peerId)
+    return true
+  }
+
+  private sendBitfield(peerId: string) {
+    const ch = this.host.channel(peerId)
+    if (!ch) return
+    ch.sendFrame(encodeSwarmMessage({ type: 'BITFIELD', transferId: this.transferId, bits: this.have.toBytes() }))
+    this.bitfieldSent.set(peerId, this.have.count)
+  }
+
+  private tick() {
+    if (!this.serving) return
+    if (this.phase === 'receiving') {
+      const cancels = this.scheduler.expire(this.host.now())
+      for (const c of cancels) this.sendIndex('CANCEL', c.peerId, c.index)
+      this.host.stats.timeouts += cancels.length
+      this.schedule()
+    }
+    this.checkOrphaned()
+  }
+
+  /** Without the broadcaster: end once everyone is complete, or give up when chunks are lost. */
+  private checkOrphaned() {
+    if (!this.orphaned || !this.serving) return
+    if (this.phase === 'complete') {
+      for (const state of this.peers.values()) if (!state.isComplete()) return
+      this.end()
+      return
+    }
+    if (this.phase !== 'receiving') return
+    const lost = this.scheduler.unrecoverable((i) => this.verifier.hasHash(i))
+    const now = this.host.now()
+    if (lost === 0) {
+      this.lostSince = undefined
+    } else if (this.lostSince === undefined) {
+      this.lostSince = now
+    } else if (now - this.lostSince >= this.host.tuning.settleMs) {
+      const { chunkCount, chunkSize } = this.manifest
+      this.error =
+        `The sender left before every chunk reached the group: ${lost} of ${chunkCount} chunks ` +
+        `(${formatMB(lost * chunkSize)}) aren't held by anyone still here, so the file can't be finished`
+      console.warn(`[SWARM] ${this.error}`)
+      this.leave('ended')
+    }
   }
 
   private async onPiece(from: string, index: number, payload: Uint8Array) {
@@ -312,7 +395,15 @@ export class ReceiveRun {
     this.inFlight.delete(index)
     this.host.stats.corrupt++
     console.warn(`[SWARM] Chunk ${index} from ${from} failed its hash check`)
-    this.scheduler.onCorrupt(from, index)
+    const limit = this.scheduler.onCorrupt(from, index)
+    if (limit && from !== this.senderId && this.peers.has(from)) {
+      // The broadcaster's own chunks define the hashes; only receivers are dropped.
+      console.warn(`[SWARM] Dropping ${from}: too many bad chunks`)
+      this.host.stats.droppedPeers.push(from)
+      this.removeFromSwarm(from)
+      this.host.dropPeer(from, 'sent chunks that failed their hash check')
+      this.host.changed()
+    }
     this.schedule()
   }
 
@@ -332,6 +423,7 @@ export class ReceiveRun {
     const done = encodeSwarmMessage({ type: 'DONE', transferId: this.transferId })
     for (const peerId of this.peers.keys()) this.host.channel(peerId)?.sendFrame(done)
     this.maybeExport()
+    this.checkOrphaned()
   }
 
   private maybeExport() {
@@ -360,13 +452,11 @@ export class ReceiveRun {
       })
   }
 
-  private leave(phase: 'declined' | 'failed') {
+  private leave(phase: 'declined' | 'failed' | 'ended') {
     const leave = { type: 'LEAVE', transferId: this.transferId } as const
     for (const peerId of this.host.connectedPeers()) this.host.channel(peerId)?.sendControl(leave)
     this.phase = phase
-    this.broadcastOver = true
-    this.server.stop()
-    this.queue = null
+    this.stop()
     this.release()
     this.host.changed()
   }
@@ -377,9 +467,22 @@ export class ReceiveRun {
     this.leave('failed')
   }
 
+  /** Stop exchanging messages for this transfer. */
+  private stop() {
+    this.broadcastOver = true
+    this.server.stop()
+    this.queue = null
+    this.stopTick?.()
+    this.stopTick = null
+  }
+
   private release() {
     if (this.released) return
     this.released = true
     void this.store?.abort()
   }
+}
+
+function formatMB(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
