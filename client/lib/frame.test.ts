@@ -59,6 +59,12 @@ describe('encodeFrame / decodeFrame', () => {
     expect(() => decodeFrame(buf)).toThrow(/too short/)
   })
 
+  it.each(Object.entries(FrameType))('decodes frame type %s', (_, frameType) => {
+    const frame = decodeFrame(encodeFrame({ transferId: ID, chunkIndex: 5, payload: new Uint8Array([9]), frameType }))
+    expect(frame.frameType).toBe(frameType)
+    expect(frame.chunkIndex).toBe(5)
+  })
+
   it('rejects an unknown frame type', () => {
     const buf = encodeFrame({ transferId: ID, chunkIndex: 0, payload: new Uint8Array(0) })
     new Uint8Array(buf)[1] = 99

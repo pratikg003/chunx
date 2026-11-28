@@ -1,4 +1,4 @@
-import { decodeFrame, isTransferId } from './frame'
+import { decodeFrame, FrameType, isTransferId } from './frame'
 import { CancelReason, ReceiveProgress } from './types'
 
 // ============================================================================
@@ -332,6 +332,7 @@ export class FileReceiver {
       console.warn('[RECEIVER] Dropping malformed frame:', (err as Error).message)
       return false
     }
+    if (frame.frameType !== FrameType.CHUNK) return false // swarm frames aren't for this path
 
     const t = this.transfer
     if (!t || frame.transferId !== t.transferId) {

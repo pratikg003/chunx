@@ -11,15 +11,36 @@
 //   18      4     chunkIndex  (u32)
 //   22      n     payload
 //
+// CHUNK is the only type the 1:1 transfer uses. The others are the mesh
+// broadcast (swarm) messages, encoded by lib/swarm/protocol.ts; for them the
+// chunkIndex field carries the chunk index (or the first index, for HASHES).
+//
 // Full spec: docs/specs/protocol.md.
 // ============================================================================
 
 export const FRAME_VERSION = 2
 
 export const FrameType = {
+  /** One chunk of the file (swarm: PIECE). */
   CHUNK: 1,
+  /** Swarm: which chunks the sender holds, packed MSB-first. */
+  BITFIELD: 2,
+  /** Swarm: the sender just verified one more chunk. */
+  HAVE: 3,
+  /** Swarm: please send this chunk. */
+  REQUEST: 4,
+  /** Swarm: no longer need that chunk. */
+  CANCEL: 5,
+  /** Swarm: can't serve that request. */
+  REJECT: 6,
+  /** Swarm: the sender holds every chunk. */
+  DONE: 7,
+  /** Swarm: SHA-256 hashes of a run of chunks, only from the broadcaster. */
+  HASHES: 8,
 } as const
 export type FrameType = (typeof FrameType)[keyof typeof FrameType]
+
+const FRAME_TYPES: ReadonlySet<number> = new Set(Object.values(FrameType))
 
 export const TRANSFER_ID_BYTES = 16
 export const HEADER_SIZE = 1 + 1 + TRANSFER_ID_BYTES + 4 // 22
@@ -95,12 +116,12 @@ export function decodeFrame(buf: ArrayBuffer): Frame {
   }
 
   const frameType = view.getUint8(1)
-  if (frameType !== FrameType.CHUNK) {
+  if (!FRAME_TYPES.has(frameType)) {
     throw new FrameError(`Unknown frame type: ${frameType}`)
   }
 
   return {
-    frameType,
+    frameType: frameType as FrameType,
     transferId: bytesToHex(new Uint8Array(buf, 2, TRANSFER_ID_BYTES)),
     chunkIndex: view.getUint32(2 + TRANSFER_ID_BYTES, false),
     payload: new Uint8Array(buf, HEADER_SIZE),
