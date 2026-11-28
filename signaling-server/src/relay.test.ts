@@ -91,7 +91,7 @@ describe('relay', () => {
         const { code } = group(8);
         const late = fakeSocket();
         handleMessage(late, msg({ type: 'JOIN_SESSION', code }));
-        expect(late.sent).toEqual([{ type: 'SESSION_FULL' }]);
+        expect(late.sent).toEqual([{ type: 'SESSION_FULL', max: 8 }]);
 
         const lost = fakeSocket();
         handleMessage(lost, msg({ type: 'JOIN_SESSION', code: 'NOPE!' }));

@@ -30,12 +30,16 @@ import type { ClientMessage, DataChannelControlMessage, ServerMessage } from '..
 import type { SwarmChannel } from './channel'
 import { decodeSwarmMessage, parseManifest, type SwarmMessage } from './protocol'
 import { ReceiveRun, type ReceivePhase } from './receiveRun'
-import { newStats, RUN_DEFAULTS, type BroadcastStats, type RunHost, type RunTuning } from './runHost'
+import { newStats, RUN_DEFAULTS, type BroadcastStats, type GroupStats, type MemberProgress, type RunHost, type RunTuning } from './runHost'
 import { SendRun } from './sendRun'
 import { sha256 } from './verifier'
 
 /** Frames buffered while no transfer is running. */
 const MAX_EARLY = 1024
+
+export type { GroupStats, MemberProgress }
+
+const NO_GROUP: GroupStats = { rate: 0, minCopies: null }
 
 export type SendView = {
   role: 'send'
@@ -48,6 +52,9 @@ export type SendView = {
   done: number
   /** Receivers that declined, failed or disconnected. */
   left: number
+  /** Each receiver's progress. */
+  members: MemberProgress[]
+  group: GroupStats
   error: string | null
 }
 
@@ -62,6 +69,11 @@ export type ReceiveView = {
   peers: number
   /** The broadcaster left; finishing with the other receivers. */
   orphaned: boolean
+  /** Orphaned, and some missing chunk is held by nobody still here: it can't finish. */
+  stalled: boolean
+  /** The other members of our swarm (the broadcaster as `sending`), and those who left it. */
+  members: MemberProgress[]
+  group: GroupStats
   saved: boolean
   saving: boolean
   saveError: string | null
@@ -76,6 +88,10 @@ export interface BroadcastView {
   lockHolder: string | null
   /** Our last claim was denied: the holder at that time. */
   denied: string | null
+  /** Peers we disconnected for sending chunks that failed their hash check (this session). */
+  removed: string[]
+  /** A finished file we hadn't saved, discarded when the current broadcast arrived. */
+  discarded: string | null
   transfer: SendView | ReceiveView | null
 }
 
@@ -113,6 +129,8 @@ export class BroadcastSession {
   private early: { from: string; msg: SwarmMessage }[] = []
   private readonly listeners = new Set<(view: BroadcastView) => void>()
   private destroyed = false
+  private readonly removed: string[] = []
+  private discarded: string | null = null
   /** Counters for the current or last transfer. */
   stats: BroadcastStats | null = null
 
@@ -249,7 +267,10 @@ export class BroadcastSession {
   }
 
   getView(): BroadcastView {
-    return { selfId: this.selfId, lockHolder: this.lockHolder, denied: this.denied, transfer: this.transferView() }
+    return {
+      selfId: this.selfId, lockHolder: this.lockHolder, denied: this.denied,
+      removed: [...this.removed], discarded: this.discarded, transfer: this.transferView(),
+    }
   }
 
   /**
@@ -305,7 +326,9 @@ export class BroadcastSession {
     }
     if (this.lockHolder !== null && this.lockHolder !== from) return
 
-    this.run?.destroy()
+    const prev = this.run
+    this.discarded = prev instanceof ReceiveRun && prev.phase === 'complete' && !prev.saved ? prev.manifest.name : null
+    prev?.destroy()
     const host = this.host(from)
     host.stats.transferId = manifest.transferId
     const run = new ReceiveRun(manifest, from, host)
@@ -329,7 +352,10 @@ export class BroadcastSession {
       sha256: this.opts.sha256 ?? sha256,
       createStore: this.opts.createStore ?? createChunkStore,
       every: this.opts.every ?? every,
-      dropPeer: (peerId, reason) => this.opts.dropPeer?.(peerId, reason),
+      dropPeer: (peerId, reason) => {
+        if (!this.removed.includes(peerId)) this.removed.push(peerId)
+        this.opts.dropPeer?.(peerId, reason)
+      },
       autoDownload: this.opts.autoDownload ?? true,
       tuning: { ...RUN_DEFAULTS, ...this.opts.tuning },
       stats,
@@ -343,7 +369,7 @@ export class BroadcastSession {
     if (p) {
       return {
         role: 'send', phase: p.phase, fileName: p.file.name, size: p.file.size,
-        progress: 0, receivers: 0, done: 0, left: 0, error: p.error,
+        progress: 0, receivers: 0, done: 0, left: 0, members: [], group: NO_GROUP, error: p.error,
       }
     }
     const run = this.run
@@ -351,12 +377,13 @@ export class BroadcastSession {
     if (run instanceof SendRun) {
       return {
         role: 'send', phase: run.phase, fileName: run.manifest.name, size: run.manifest.size,
-        progress: run.progress, ...run.counts, error: null,
+        progress: run.progress, ...run.counts, members: run.members, group: run.group, error: null,
       }
     }
     return {
       role: 'receive', phase: run.phase, fileName: run.manifest.name, size: run.manifest.size,
       progress: run.progress, senderId: run.senderId, peers: run.peerCount, orphaned: run.orphaned,
+      stalled: run.stalled, members: run.members, group: run.group,
       saved: run.saved, saving: run.saving, saveError: run.saveError,
       memoryWarning: run.memoryWarning, error: run.error,
     }

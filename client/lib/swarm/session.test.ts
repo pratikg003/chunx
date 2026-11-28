@@ -256,10 +256,22 @@ describe('BroadcastSession', () => {
 
     await vi.waitFor(() => expect(sendView(sender).phase).toBe('sent'), WAIT)
     expect(sendView(sender)).toMatchObject({ receivers: 3, done: 3, left: 0, progress: 1 })
+    expect(sendView(sender).members).toEqual(['p1', 'p2', 'p3'].map((peerId) => ({ peerId, progress: 1, status: 'done' })))
+    expect(sendView(sender).group.rate).toBeGreaterThan(0)
+    // The fewest-copies scan is throttled, so it can lag for a moment.
+    await vi.waitFor(() => expect(sendView(sender).group.minCopies).toBe(3), WAIT)
     await vi.waitFor(() => expect(lock.holder).toBeNull())
 
     for (const [i, r] of receivers.entries()) {
       expect(receiveView(r)).toMatchObject({ phase: 'complete', saved: true, progress: 1, senderId: 'p0', peers: 3 })
+      const others = ['p1', 'p2', 'p3'].filter((id) => id !== `p${i + 1}`)
+      expect(receiveView(r).members).toEqual(
+        expect.arrayContaining([
+          { peerId: 'p0', progress: 1, status: 'sending' },
+          ...others.map((peerId) => ({ peerId, progress: 1, status: 'done' })),
+        ]),
+      )
+      await vi.waitFor(() => expect(receiveView(r).group.minCopies).toBe(3), WAIT)
       expect(handles[i].written).toHaveLength(1)
       expect(await sameBytes(handles[i].written[0], bytes)).toBe(true)
       // Released once the broadcast ended.
@@ -305,7 +317,10 @@ describe('BroadcastSession', () => {
     for (const v of victims) {
       expect(v.stats!.corrupt).toBeGreaterThanOrEqual(3) // plus any still being hashed at the drop
       expect(v.stats!.droppedPeers).toEqual(['p1'])
+      expect(v.getView().removed).toEqual(['p1'])
+      expect(receiveView(v).members).toContainEqual(expect.objectContaining({ peerId: 'p1', status: 'left' }))
     }
+    expect(sender.getView().removed).toEqual([])
     for (const h of handles) expect(await sameBytes(h.written[0], bytes)).toBe(true)
     expect(tamperer.stats!.corrupt).toBe(0)
   })
@@ -364,6 +379,12 @@ describe('BroadcastSession', () => {
     const [sender, ...receivers] = sessions
     const { file } = seededFile(64 * CHUNK_SIZE)
     let left = false
+    const stalled = new Set<number>()
+    receivers.forEach((r, i) =>
+      r.onChange((v) => {
+        if (v.transfer?.role === 'receive' && v.transfer.orphaned && v.transfer.stalled) stalled.add(i)
+      }),
+    )
     sender.onChange(() => {
       const sent = Object.values(sender.stats?.piecesSent ?? {}).reduce((n, x) => n + x, 0)
       if (!left && sent >= 4) {
@@ -378,6 +399,8 @@ describe('BroadcastSession', () => {
       await vi.waitFor(() => expect(receiveView(r).phase).toBe('ended'), WAIT)
       expect(receiveView(r).error).toMatch(/^The sender left before every chunk reached the group: \d+ of 64 chunks .* can't be finished$/)
     }
+    // Before giving up, the view said it couldn't finish.
+    expect(stalled.size).toBe(2)
   })
 
   it('a peer that connects mid-broadcast joins it and finishes', async () => {
@@ -397,7 +420,8 @@ describe('BroadcastSession', () => {
     await vi.waitFor(() => expect(sendView(sender).phase).toBe('sent'), WAIT)
     expect(joinedAt).toBeLessThan(1)
     expect(sendView(sender)).toMatchObject({ receivers: 3, done: 3, left: 0 })
-    expect(receiveView(late)).toMatchObject({ phase: 'complete', saved: true, peers: 3 })
+    // Its DONE ends the broadcast; the export finishes just after.
+    await vi.waitFor(() => expect(receiveView(late)).toMatchObject({ phase: 'complete', saved: true, peers: 3 }))
     for (const h of handles) expect(await sameBytes(h.written[0], bytes)).toBe(true)
     // It also traded with the other receivers, not only the sender.
     const { piecesReceived } = late.stats!
@@ -508,6 +532,27 @@ describe('BroadcastSession', () => {
     for (const r of sessions.slice(1)) await vi.waitFor(() => expect(receiveView(r).phase).toBe('ended'))
     await vi.waitFor(() => expect(lock.holder).toBeNull())
     for (const id of ['p1', 'p2']) for (const s of stores.get(id)!) expect(s.isComplete()).toBe(false)
+  })
+
+  it('says when a new broadcast discards a finished file that was never saved', async () => {
+    const { lock, sessions } = network(2)
+    const [sender, receiver] = sessions
+    const send = async (name: string) => {
+      sender.startBroadcast(seededFile(2 * CHUNK_SIZE, name).file)
+      await vi.waitFor(() => expect(receiveView(receiver)?.fileName).toBe(name))
+      await vi.waitFor(() => expect(lock.holder).toBeNull(), WAIT)
+    }
+
+    await send('first.bin')
+    expect(receiveView(receiver)).toMatchObject({ phase: 'complete', saved: false })
+    expect(receiver.getView().discarded).toBeNull()
+    await send('second.bin')
+    expect(receiver.getView().discarded).toBe('first.bin')
+
+    receiver.setSaveHandle(fakeHandle().handle)
+    await vi.waitFor(() => expect(receiveView(receiver).saved).toBe(true))
+    await send('third.bin')
+    expect(receiver.getView().discarded).toBeNull()
   })
 
   it('replays frames that arrive before the MANIFEST', async () => {

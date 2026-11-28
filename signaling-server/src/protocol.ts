@@ -25,7 +25,7 @@ export type ServerMessage =
     | { type: 'PEER_JOINED'; peerId: string }
     | { type: 'PEER_LEFT'; peerId: string }
     | { type: 'SESSION_NOT_FOUND' }
-    | { type: 'SESSION_FULL' }
+    | { type: 'SESSION_FULL'; max: number }
     | { type: 'OFFER'; from: string; sdp: RTCSessionDescriptionInit }
     | { type: 'ANSWER'; from: string; sdp: RTCSessionDescriptionInit }
     | { type: 'ICE_CANDIDATE'; from: string; candidate: RTCIceCandidateInit }

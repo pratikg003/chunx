@@ -1,11 +1,14 @@
 import type { PeerInfo } from '@/lib/peerManager'
 import { peerName, shortId } from '@/lib/peerName'
+import type { BroadcastView, MemberProgress } from '@/lib/swarm/session'
 
 export type VerifyStatus = 'unverified' | 'matched' | 'mismatched'
 
 interface Props {
   selfId: string | null
   peers: PeerInfo[]
+  /** For each peer's part in the current broadcast, and peers removed for bad data. */
+  broadcast: BroadcastView
   verify: Record<string, VerifyStatus>
   onVerifyChange: (peerId: string, status: VerifyStatus) => void
   /** Leave the session (offered when a code doesn't match). */
@@ -28,7 +31,8 @@ const STATE_DOT: Record<PeerInfo['state'], string> = {
  * Every other member of the session, with its connection state and the
  * verification code of our connection to it (see lib/verification.ts).
  */
-export function PeerList({ selfId, peers, verify, onVerifyChange, onDisconnect }: Props) {
+export function PeerList({ selfId, peers, broadcast, verify, onVerifyChange, onDisconnect }: Props) {
+  const members = liveMembers(broadcast)
   const anyUnverified = peers.some(
     (p) => p.state === 'connected' && Array.isArray(p.code) && (verify[p.peerId] ?? 'unverified') === 'unverified'
   )
@@ -58,6 +62,8 @@ export function PeerList({ selfId, peers, verify, onVerifyChange, onDisconnect }
           <PeerRow
             key={peer.peerId}
             peer={peer}
+            member={members.get(peer.peerId)}
+            removed={broadcast.removed.includes(peer.peerId)}
             status={verify[peer.peerId] ?? 'unverified'}
             onStatusChange={(s) => onVerifyChange(peer.peerId, s)}
             onDisconnect={onDisconnect}
@@ -68,14 +74,27 @@ export function PeerList({ selfId, peers, verify, onVerifyChange, onDisconnect }
   )
 }
 
-interface RowProps {
+/** Each peer's part in the broadcast being received or sent, while it runs. */
+function liveMembers(view: BroadcastView): Map<string, MemberProgress> {
+  const t = view.transfer
+  const live =
+    t?.role === 'send' ? t.phase === 'sending' || t.phase === 'sent' : t?.phase === 'preparing' || t?.phase === 'receiving' || t?.phase === 'complete'
+  return new Map(live ? t!.members.map((m) => [m.peerId, m]) : [])
+}
+
+interface CodeProps {
   peer: PeerInfo
   status: VerifyStatus
   onStatusChange: (status: VerifyStatus) => void
   onDisconnect: () => void
 }
 
-function PeerRow({ peer, status, onStatusChange, onDisconnect }: RowProps) {
+interface RowProps extends CodeProps {
+  member: MemberProgress | undefined
+  removed: boolean
+}
+
+function PeerRow({ peer, member, removed, status, onStatusChange, onDisconnect }: RowProps) {
   const border =
     status === 'mismatched' ? 'border-red-900/50 bg-red-950/30'
       : status === 'matched' ? 'border-green-900/40 bg-neutral-800/40'
@@ -86,6 +105,7 @@ function PeerRow({ peer, status, onStatusChange, onDisconnect }: RowProps) {
       data-testid="peer-row"
       data-peer-id={peer.peerId}
       data-state={peer.state}
+      data-removed={removed || undefined}
       className={`p-4 border rounded-xl ${border}`}
     >
       <div className="flex items-center justify-between gap-3">
@@ -94,16 +114,50 @@ function PeerRow({ peer, status, onStatusChange, onDisconnect }: RowProps) {
         </p>
         <p className="flex items-center gap-2 text-xs text-neutral-400 shrink-0">
           <span className={`w-2 h-2 rounded-full ${STATE_DOT[peer.state]}`} />
-          {STATE_LABEL[peer.state]}
+          {removed ? 'Removed' : STATE_LABEL[peer.state]}
         </p>
       </div>
 
       {peer.state === 'connected' && <Code peer={peer} status={status} onStatusChange={onStatusChange} onDisconnect={onDisconnect} />}
+      {peer.state === 'failed' && (removed ? (
+        <p data-testid="peer-removed" className="mt-2 text-sm text-red-300">
+          Disconnected for sending file data that failed its integrity check. Its bad chunks were thrown away and fetched
+          again from others.
+        </p>
+      ) : (
+        <p data-testid="peer-failed" className="mt-2 text-sm text-neutral-400">
+          No direct connection to this peer. Chunx has no relay server, so some networks (strict firewalls, some mobile
+          and corporate NATs) can&apos;t connect directly. The rest of the session carries on without them.
+        </p>
+      ))}
+      {member && !removed && <MemberRow member={member} />}
     </li>
   )
 }
 
-function Code({ peer, status, onStatusChange, onDisconnect }: RowProps) {
+/** This peer's progress in the current broadcast. */
+function MemberRow({ member }: { member: MemberProgress }) {
+  const pct = Math.floor(member.progress * 100)
+  if (member.status === 'sending') {
+    return (
+      <p data-testid="peer-progress" data-status="sending" className="mt-3 text-xs font-medium text-blue-300">
+        Broadcasting this file
+      </p>
+    )
+  }
+  const label = member.status === 'done' ? 'Has the whole file' : member.status === 'left' ? `Left at ${pct}%` : `${pct}% received`
+  const bar = member.status === 'done' ? 'bg-green-500' : member.status === 'left' ? 'bg-neutral-600' : 'bg-blue-500'
+  return (
+    <div data-testid="peer-progress" data-status={member.status} className="mt-3 flex items-center gap-3">
+      <div className="h-1.5 flex-1 bg-neutral-900 rounded-full overflow-hidden border border-neutral-800">
+        <div className={`h-full transition-all duration-300 ease-out ${bar}`} style={{ width: `${member.progress * 100}%` }} />
+      </div>
+      <p className={`text-xs shrink-0 w-32 text-right ${member.status === 'left' ? 'text-neutral-500' : 'text-neutral-300'}`}>{label}</p>
+    </div>
+  )
+}
+
+function Code({ peer, status, onStatusChange, onDisconnect }: CodeProps) {
   if (peer.code === null) return null
   if (peer.code === 'unavailable') {
     return <p className="mt-2 text-sm text-neutral-400">Verification code unavailable for this connection.</p>

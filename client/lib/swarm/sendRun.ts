@@ -23,7 +23,8 @@ import { CHUNK_SIZE } from '../transferConstants'
 import { RemotePeerState } from './peerState'
 import { PieceServer } from './pieceServer'
 import { encodeSwarmMessage, MAX_HASHES_PER_MESSAGE, type SwarmManifest, type SwarmMessage } from './protocol'
-import { countSent, type RunHost } from './runHost'
+import { RateMeter } from './rate'
+import { countSent, MIN_COPIES_EVERY_MS, type GroupStats, type MemberProgress, type RunHost } from './runHost'
 import { Uploader } from './uploader'
 
 /** Chunks hashed (and announced in one HASHES message) at a time. */
@@ -46,6 +47,9 @@ export class SendRun {
   /** Receivers still in that hold each chunk. */
   private readonly copies: Uint16Array
   private readonly fullBitfield: ArrayBuffer
+  /** Chunks the receivers gain, from their HAVEs. */
+  private readonly rate = new RateMeter()
+  private minCopies: { at: number; covered: number; value: number | null } | null = null
 
   constructor(
     private readonly file: File,
@@ -123,7 +127,10 @@ export class SendRun {
           }
           break
         case 'HAVE':
-          if (state.applyHave(msg.index) && this.copies[msg.index]++ === 0) this.host.stats.covered++
+          if (state.applyHave(msg.index)) {
+            if (this.copies[msg.index]++ === 0) this.host.stats.covered++
+            this.rate.add(expectedChunkLength(this.manifest, msg.index), this.host.now())
+          }
           break
         case 'DONE':
           this.uncount(state)
@@ -203,6 +210,32 @@ export class SendRun {
       else if (s === 'left') left++
     }
     return { receivers: this.status.size, done, left }
+  }
+
+  /** Each receiver's progress. */
+  get members(): MemberProgress[] {
+    const { chunkCount } = this.manifest
+    return [...this.status].map(([peerId, status]) => ({
+      peerId,
+      status,
+      progress: status === 'done' || chunkCount === 0 ? 1 : this.states.get(peerId)!.haveCount / chunkCount,
+    }))
+  }
+
+  get group(): GroupStats {
+    const now = this.host.now()
+    const { covered } = this.host.stats
+    const { chunkCount } = this.manifest
+    const cache = this.minCopies
+    if (!cache || cache.covered !== covered || now - cache.at >= MIN_COPIES_EVERY_MS) {
+      let value: number | null = null
+      if (chunkCount > 0 && [...this.status.values()].some((s) => s !== 'left')) {
+        // Until every chunk is covered the answer is 0, without a scan.
+        value = covered < chunkCount ? 0 : this.copies.reduce((min, n) => Math.min(min, n), Infinity)
+      }
+      this.minCopies = { at: now, covered, value }
+    }
+    return { rate: this.rate.rate(now), minCopies: this.minCopies!.value }
   }
 
   // ---------------------------------------------------------------------------

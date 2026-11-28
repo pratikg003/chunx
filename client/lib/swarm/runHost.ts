@@ -37,6 +37,25 @@ export function countSent(stats: BroadcastStats, peerId: string, bytes: number) 
   stats.bytesSent += bytes
 }
 
+/** Another member's part in a broadcast, as this member sees it. */
+export interface MemberProgress {
+  peerId: string
+  /** 0–1: share of the file they hold (when they left, for `left`). */
+  progress: number
+  status: 'sending' | 'receiving' | 'done' | 'left'
+}
+
+/** How a broadcast is going across the group. */
+export interface GroupStats {
+  /** Bytes per second the receivers gain, summed over the ones we hear from. */
+  rate: number
+  /** Fewest copies of any chunk among the receivers still here; null with none. */
+  minCopies: number | null
+}
+
+/** The fewest-copies scan is O(chunks × peers): it runs at most this often. */
+export const MIN_COPIES_EVERY_MS = 500
+
 /** Timing and limits of a run. Tests shrink them. */
 export interface RunTuning {
   /** How often a receiver checks request timeouts and whether it can still finish. */

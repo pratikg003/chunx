@@ -4,7 +4,8 @@ import { openSession, seededBytes, sha256File } from './helpers'
 
 // Roadmap 2.6: one member broadcasts to three others over the mesh. Every
 // receiver ends up with the exact file, receivers pass chunks to each other,
-// and the others see that a broadcast is in progress while it runs.
+// and the others see that a broadcast is in progress while it runs. Roadmap
+// 2.8: the sender's peer list shows each receiver's progress.
 
 interface Stats {
     senderId: string
@@ -47,6 +48,8 @@ test('one sender broadcasts to three receivers, who trade chunks with each other
         }
 
         await expect(sender.getByText('Successfully sent payload.bin to 3 peers')).toBeVisible()
+        // The sender's peer list shows every receiver with the whole file.
+        await expect(sender.locator('[data-testid=peer-row] [data-testid=peer-progress][data-status=done]')).toHaveCount(3)
         // The lock is released once everyone is done.
         for (const page of receivers) await expect(page.getByTestId('broadcast-busy')).toHaveCount(0)
 

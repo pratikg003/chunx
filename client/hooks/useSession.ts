@@ -19,9 +19,9 @@ function savePicker(): SaveFilePicker | null {
 
 const noSubscribe = () => () => {}
 
-export type SessionError = 'not-found' | 'full'
+export type SessionError = { kind: 'not-found' } | { kind: 'full'; max: number }
 
-const EMPTY_VIEW: BroadcastView = { selfId: null, lockHolder: null, denied: null, transfer: null }
+const EMPTY_VIEW: BroadcastView = { selfId: null, lockHolder: null, denied: null, removed: [], discarded: null, transfer: null }
 
 /**
  * Joins session `code` and runs everything below the UI: signaling, the
@@ -73,8 +73,8 @@ export function useSession(code: string | undefined) {
     manager.onPeerLeft((peerId) => broadcast.removePeer(peerId))
 
     const unsub = signaling.onMessage((msg) => {
-      if (msg.type === 'SESSION_NOT_FOUND') setError('not-found')
-      else if (msg.type === 'SESSION_FULL') setError('full')
+      if (msg.type === 'SESSION_NOT_FOUND') setError({ kind: 'not-found' })
+      else if (msg.type === 'SESSION_FULL') setError({ kind: 'full', max: msg.max })
       else broadcast.handleSignal(msg)
     })
 

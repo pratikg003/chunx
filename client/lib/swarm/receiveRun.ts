@@ -29,11 +29,12 @@
 // ============================================================================
 
 import { Bitfield } from '../chunkStore/bitfield'
-import type { ChunkStore, ExportHandle, ExportTarget } from '../chunkStore/types'
+import { expectedChunkLength, type ChunkStore, type ExportHandle, type ExportTarget } from '../chunkStore/types'
 import { RemotePeerState } from './peerState'
 import { PieceServer } from './pieceServer'
 import { encodeSwarmMessage, validateSwarmMessage, type SwarmManifest, type SwarmMessage } from './protocol'
-import { countSent, type RunHost } from './runHost'
+import { RateMeter } from './rate'
+import { countSent, MIN_COPIES_EVERY_MS, type GroupStats, type MemberProgress, type RunHost } from './runHost'
 import { Scheduler } from './scheduler'
 import { Uploader } from './uploader'
 import { ChunkVerifier } from './verifier'
@@ -70,6 +71,11 @@ export class ReceiveRun {
   private readonly have: Bitfield
   private readonly peers = new Map<string, RemotePeerState>()
   private readonly gone = new Set<string>()
+  /** Peers that left our swarm, and the share of the file they held. */
+  private readonly leftAt = new Map<string, number>()
+  /** Chunks the swarm gains: ours, and those in other receivers' HAVEs. */
+  private readonly rate = new RateMeter()
+  private minCopies: { at: number; value: number | null } | null = null
   private readonly inFlight = new Set<number>()
   /** peerId → how many chunks we held when we last sent it our BITFIELD. */
   private readonly bitfieldSent = new Map<string, number>()
@@ -123,6 +129,37 @@ export class ReceiveRun {
   /** Peers in this run's swarm, the broadcaster included while it is here. */
   get peerCount(): number {
     return this.peers.size
+  }
+
+  /** Without the broadcaster: some missing chunk is held by nobody still here. */
+  get stalled(): boolean {
+    return this.lostSince !== undefined
+  }
+
+  /** The other members of our swarm, and those who left it. */
+  get members(): MemberProgress[] {
+    const out: MemberProgress[] = []
+    for (const [peerId, state] of this.peers) {
+      if (peerId === this.senderId) out.push({ peerId, progress: 1, status: 'sending' })
+      else out.push({ peerId, progress: this.share(state), status: state.isComplete() ? 'done' : 'receiving' })
+    }
+    for (const [peerId, progress] of this.leftAt) out.push({ peerId, progress, status: 'left' })
+    return out
+  }
+
+  get group(): GroupStats {
+    const now = this.host.now()
+    if (!this.minCopies || now - this.minCopies.at >= MIN_COPIES_EVERY_MS) {
+      const receivers = [...this.peers].filter(([peerId]) => peerId !== this.senderId).map(([, s]) => s)
+      let value: number | null = this.manifest.chunkCount === 0 ? null : Infinity
+      for (let i = 0; i < this.manifest.chunkCount && value !== 0; i++) {
+        let n = this.have.has(i) ? 1 : 0
+        for (const s of receivers) if (s.has(i)) n++
+        value = Math.min(value!, n)
+      }
+      this.minCopies = { at: now, value }
+    }
+    return { rate: this.rate.rate(now), minCopies: this.minCopies.value }
   }
 
   get memoryWarning(): boolean {
@@ -182,7 +219,9 @@ export class ReceiveRun {
           this.scheduler.applyBitfield(from, msg.bits)
           break
         case 'HAVE':
-          this.scheduler.applyHave(from, msg.index)
+          if (this.scheduler.applyHave(from, msg.index) && from !== this.senderId) {
+            this.rate.add(expectedChunkLength(this.manifest, msg.index), this.host.now())
+          }
           break
         case 'DONE':
           this.scheduler.applyDone(from)
@@ -293,10 +332,18 @@ export class ReceiveRun {
   private removeFromSwarm(peerId: string): boolean {
     this.gone.add(peerId)
     this.bitfieldSent.delete(peerId)
-    if (!this.peers.delete(peerId)) return false
+    const state = this.peers.get(peerId)
+    if (!state) return false
+    this.peers.delete(peerId)
+    this.leftAt.set(peerId, peerId === this.senderId ? 1 : this.share(state))
     this.scheduler.removePeer(peerId)
     this.uploader.removePeer(peerId)
     return true
+  }
+
+  private share(state: RemotePeerState): number {
+    const { chunkCount } = this.manifest
+    return chunkCount === 0 || state.isComplete() ? 1 : state.haveCount / chunkCount
   }
 
   private sendBitfield(peerId: string) {
@@ -384,6 +431,7 @@ export class ReceiveRun {
     stats.piecesReceived[from] = (stats.piecesReceived[from] ?? 0) + 1
 
     const now = this.host.now()
+    this.rate.add(payload.byteLength, now)
     for (const c of this.scheduler.onReceived(from, index, payload.byteLength, now)) this.sendIndex('CANCEL', c.peerId, index)
     for (const peerId of this.peers.keys()) this.sendIndex('HAVE', peerId, index)
     if (this.have.isComplete()) this.complete()

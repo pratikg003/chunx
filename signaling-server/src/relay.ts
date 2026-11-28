@@ -12,6 +12,7 @@ import {
 } from "./sessionManager";
 import type { ClientMessage, ServerMessage } from "./protocol";
 import { send } from "./send";
+import { MAX_PEERS } from "./config";
 
 function sendAll(sockets: WebSocket[], message: ServerMessage) {
     for (const ws of sockets) send(ws, message);
@@ -38,7 +39,7 @@ export function handleMessage(ws: WebSocket, raw: string) {
             if (result.status === 'not_found') {
                 send(ws, { type: 'SESSION_NOT_FOUND' });
             } else if (result.status === 'full') {
-                send(ws, { type: 'SESSION_FULL' });
+                send(ws, { type: 'SESSION_FULL', max: MAX_PEERS });
             } else if (result.status === 'ok') {
                 send(ws, {
                     type: 'JOINED',
