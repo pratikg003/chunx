@@ -50,7 +50,7 @@ Session flow (full mesh, `client/lib/peerManager.ts`):
 1. "Create" opens a temporary socket and sends `CREATE_SESSION`. It closes that socket when the code arrives; the empty session waits up to `SESSION_TTL_MS` for its first member.
 2. Every member (creator or joiner) then opens a fresh socket on `/session/[code]` and sends `JOIN_SESSION`. The `?role=` query parameter no longer affects connecting.
 3. The newest member connects to every peer in `JOINED.peers`: one `RTCPeerConnection` and one DataChannel per peer, and `OFFER { to }` to each. Older members wait for that newcomer's `OFFER` (they learn of it from `PEER_JOINED`) and reply `ANSWER` to its `from`. Each pair is started by exactly one side, so offers never cross. ICE candidates that arrive before the offer are kept until it does.
-4. `PEER_LEFT` closes and removes that peer's connection. A connection whose state becomes `failed` or `closed`, or whose DataChannel closes, is dropped without retry and listed as failed until the peer leaves.
+4. `PEER_LEFT` closes and removes that peer's connection. A connection whose state becomes `failed` or `closed`, or whose DataChannel closes, is dropped without retry and listed as failed until the peer leaves. A peer dropped for sending bad chunks (§2.4) is closed and listed the same way. A member that reloads joins again with a new `peerId`, so it counts as a new peer.
 
 ## 2. DataChannel
 
@@ -66,7 +66,7 @@ The types are in `client/lib/types.ts` (`DataChannelControlMessage`). `transferI
 
 `chunkCount = ceil(size / chunkSize)`, so an empty file has zero chunks. `parseManifest` (`swarm/protocol.ts`) accepts a manifest only if `transferId` is 32 hex chars, `name`/`mimeType` are strings, `size` is a safe integer ≥ 0, `chunkSize` is > 0, and `chunkCount` matches.
 
-`LEAVE` from a receiver means it is out of that transfer: it declined, or its storage failed. Peers drop it from the transfer, and the broadcaster stops waiting for its `DONE`. `LEAVE` from the broadcaster means it cancelled the broadcast.
+`LEAVE` from a receiver means it is out of that transfer: it declined, its storage failed, or it gave up after the broadcaster left (§2.3). A receiver also answers a `MANIFEST` with `LEAVE` (for that `transferId`) while it is still finishing a broadcast whose sender left. Peers drop it from the transfer, and the broadcaster stops waiting for its `DONE`. `LEAVE` from the broadcaster means it cancelled the broadcast. Its channel closing instead means it left (§2.3).
 
 ### 2.2 Binary frame
 
@@ -90,14 +90,20 @@ Size: `chunkSize` is 64 KiB (`CHUNK_SIZE` in `client/lib/transferConstants.ts`),
 A file always goes out as a broadcast; a 1:1 transfer is a broadcast to one receiver. Only one broadcast runs per session at a time (the signaling lock, §1).
 
 1. **Claim.** The broadcaster sends `BROADCAST_CLAIM`. On `BROADCAST_GRANTED`, the receivers are the peers whose DataChannel is open at that moment. Each one gets `MANIFEST`, then a full `BITFIELD`. With no receivers, the lock is released at once.
-2. **Join.** Every member receives automatically. A `MANIFEST` starts a receive run if no run is active and the lock holder is unknown or is the manifest's sender. The receiver creates its chunk store, then sends its (empty) `BITFIELD` to every connected peer. A receiver adds another receiver to the transfer when that peer's `BITFIELD` arrives; before that it ignores the peer's frames.
+2. **Join.** Every member receives automatically. A `MANIFEST` starts a receive run if no run is active and the lock holder is unknown or is the manifest's sender. The receiver creates its chunk store, then sends its `BITFIELD` to every connected peer, and later to every peer whose channel opens while it runs. A receiver adds another receiver to the transfer when that peer's `BITFIELD` arrives; before that it ignores the peer's frames. On adding it, the receiver sends its own `BITFIELD` back if it has stored chunks since it last sent one to that peer: the peer can't have seen `HAVE`s from before it was added.
+   - **Late joiners.** A peer whose channel to the broadcaster opens mid-broadcast becomes a receiver. It gets `MANIFEST`, the full `BITFIELD`, then every `HASHES` message sent so far, in order. The broadcaster waits for its `DONE` too.
+   - After the broadcaster has left, nobody can send a newcomer trusted hashes, so it is turned away: nobody sends it a `MANIFEST`, and receivers don't send it their `BITFIELD`.
 3. **Early frames.** A frame for an unknown transfer that arrives while no run is active is buffered (1024 frames at most). The buffer is replayed when that transfer's `MANIFEST` arrives, and cleared when any run starts. This covers another receiver's `BITFIELD` overtaking the broadcaster's `MANIFEST` on a different channel.
 4. **Transfer.** The swarm messages and rules of §2.4.
 5. **Done.** A receiver holding every chunk sends `DONE` to its peers and exports the file (a download, or a file the user picked). It keeps serving chunks until the broadcast ends.
-6. **End.** Once every receiver has sent `DONE` or `LEAVE`, or dropped its channel, the broadcaster sends `BROADCAST_RELEASE`. A receive run ends when the lock changes away from its broadcaster (`BROADCAST_STATE`), on `LEAVE` from the broadcaster, or when the broadcaster's channel closes. A receiver whose file is incomplete then discards it. A complete one releases its store after the export.
+6. **End.** Once every receiver has sent `DONE` or `LEAVE`, or dropped its channel, the broadcaster sends `BROADCAST_RELEASE`. A receive run ends when the lock changes away from its broadcaster (`BROADCAST_STATE`), or on `LEAVE` from the broadcaster. A receiver whose file is incomplete then discards it. A complete one releases its store after the export.
 7. **Cancel.** The broadcaster sends `LEAVE` to each receiver and `BROADCAST_RELEASE`. The in-band `LEAVE` follows the `MANIFEST` on the same ordered channel, so a receiver can't miss the cancel even if `BROADCAST_STATE` reaches it before the `MANIFEST`.
+8. **Sender leaves.** The broadcaster's channel closes without a `LEAVE`, e.g. it closed its page. Leaving the session doesn't release the lock. The server releases it when the socket closes, after `PEER_LEFT`, so receivers learn that the sender left before the lock change reaches them. Receivers then finish among themselves and ignore the lock from then on.
+   - A complete receiver keeps serving until every peer in its swarm is complete (or gone), then ends.
+   - A receiver missing a chunk that no connected peer holds, or whose hash it lacks, gives up once that has lasted 3 s (`settleMs`). It sends `LEAVE` and ends with an error saying how many chunks (and MB) can't be recovered.
+   - While a receiver is still finishing, a new broadcast's `MANIFEST` gets `LEAVE` back, and the receiver can't start a broadcast itself.
 
-Peers leaving mid-broadcast are only removed. There are no retries, timeouts or late joiners yet (roadmap 2.7).
+A receiver that leaves (`LEAVE`, or its channel closes) is removed from every other receiver's swarm. The others re-ask other peers for whatever they had requested from it (§2.4).
 
 ### 2.4 Swarm messages (mesh broadcast)
 The code lives in `client/lib/swarm/`: `protocol.ts` handles encoding and checks, `verifier.ts` the hash checks, `peerState.ts` keeps a record per remote peer, and `sendRun.ts` / `receiveRun.ts` run the two sides.
@@ -122,12 +128,13 @@ The code lives in `client/lib/swarm/`: `protocol.ts` handles encoding and checks
 - An index ≥ `chunkCount`, a `PIECE` of the wrong length, a `BITFIELD` of the wrong length or with trailing bits set, or a `HASHES` run past the last chunk is dropped.
 - `MANIFEST` and `HASHES` are accepted only when they come straight from the broadcaster's `peerId`, never when another peer passes them on. For a hash index that already has one, the first hash wins.
 - The broadcaster hashes chunks in runs of 64 (`HASH_RUN`), the first time a run is needed, and sends that run's `HASHES` to every receiver **before** any of the run's chunks go out to anyone. This adds 32 bytes per 64 KiB chunk (about 0.05%).
-- A receiver checks every `PIECE` against its hash before storing, announcing or passing it on, and sends `HAVE` only for verified chunks. A chunk that fails is dropped, requested again from another peer and counted against its sender.
+- A receiver checks every `PIECE` against its hash before storing, announcing or passing it on, and sends `HAVE` only for verified chunks. A chunk that fails is dropped, requested again from another peer and counted against its sender. After 3 failed chunks (`maxCorrupt`) from one receiver, the receiver stops using that peer and closes its connection (§1, step 4). The broadcaster is never dropped this way.
 - A `PIECE` whose hash hasn't arrived yet is held unverified (64 at most; past that it is dropped and requested again). When its hash arrives it is accepted or rejected.
 
 **Scheduling** (`swarm/scheduler.ts`, `swarm/uploader.ts`; these change no message formats):
 - Receivers request the rarest chunks first (at random for their first 4), keeping 2–32 requests open per peer, sized from that peer's throughput. They ask other receivers before the broadcaster. A non-broadcaster peer is asked only for chunks whose hash the receiver already holds, so nothing waits unverified.
-- A peer is never asked twice for the same chunk. A `REJECT` excludes that pair until some peer leaves.
+- A peer is asked for a chunk at most once while that request is open or answered. A `REJECT` excludes that pair for 2 s (`retryMs`), or until some peer leaves.
+- **Timeouts:** a request unanswered for `4 ×` the time that peer's open requests should take at its measured throughput is cancelled (`CANCEL`) and excluded like a `REJECT`. The limit is clamped to 3–30 s, and is 10 s while the peer has sent nothing within the last 5 s. Each timeout halves that peer's pipeline (at least 2), and each chunk it then delivers adds one back.
 - Endgame: once the missing chunks are no more than the open requests, each is also asked of other holders. When the first verified copy arrives, `CANCEL` goes to the rest.
 - Requests are answered round-robin across peers, oldest first. A channel above 1 MiB `bufferedAmount` waits.
 - **Seeding:** until every chunk has gone out once, the broadcaster answers a `REQUEST` for a chunk it has already sent with `REJECT`, and the receiver fetches it from the peer that holds it. If the only peer that got a chunk leaves before anyone else holds it, the chunk counts as unsent again.
