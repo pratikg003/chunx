@@ -76,10 +76,12 @@ All integers are big-endian. The header is 22 bytes. `client/lib/frame.ts` imple
 | Offset | Size | Field | Value |
 |---|---|---|---|
 | 0 | 1 | version | `2` |
-| 1 | 1 | frameType | `1` = CHUNK (the only type so far; later types go in `FrameType` in `frame.ts`) |
+| 1 | 1 | frameType | See below; all values are in `FrameType` in `frame.ts` |
 | 2 | 16 | transferId | Raw bytes of the hex `transferId` |
-| 18 | 4 | chunkIndex | u32, zero-based |
-| 22 | n | payload | Bytes `[chunkIndex·chunkSize, …)` of the file |
+| 18 | 4 | chunkIndex | u32, zero-based (for swarm frames: see §2.4) |
+| 22 | n | payload | For CHUNK: bytes `[chunkIndex·chunkSize, …)` of the file |
+
+Frame types: `1` CHUNK, `2` BITFIELD, `3` HAVE, `4` REQUEST, `5` CANCEL, `6` REJECT, `7` DONE, `8` HASHES. The 1:1 transfer uses only CHUNK; `fileReceiver.ts` drops every other type. Types 2–8 are the mesh broadcast messages (§2.4).
 
 `decodeFrame` throws `FrameError` if a frame is shorter than 22 bytes, has another version, or has an unknown frame type.
 
@@ -98,4 +100,30 @@ Size: `chunkSize` is 64 KiB (`CHUNK_SIZE` in `client/lib/fileSender.ts`), so a f
   - If fewer than `chunkCount` frames have arrived, the transfer fails; otherwise the file is finalized.
 - A failure discards the data (it aborts the native file or drops the blob chunks) and sends `FILE_CANCEL` with `failed`. No partial file is saved.
 
-There is no whole-file hash. DTLS already protects 1:1 transfers, and mesh transfers add per-chunk hashes (subphase 2.4).
+There is no whole-file hash. DTLS already protects 1:1 transfers, and mesh transfers add per-chunk hashes (§2.4).
+
+### 2.4 Swarm messages (mesh broadcast)
+Not yet wired into the app (subphase 2.6). The code lives in `client/lib/swarm/`: `protocol.ts` handles encoding and checks, `verifier.ts` the hash checks, and `peerState.ts` keeps a record per remote peer.
+
+`MANIFEST` is the JSON control message from §2.1 (same fields; `parseManifest` validates it). Every other swarm message is a binary frame (§2.2) whose `chunkIndex` field holds the value in the **index** column:
+
+| Message | frameType | index | payload | Sent by |
+|---|---|---|---|---|
+| `PIECE` | 1 (CHUNK) | chunk | The chunk's bytes, exactly `min(chunkSize, size − index·chunkSize)` | Anyone holding a verified chunk, in reply to `REQUEST` |
+| `BITFIELD` | 2 | 0 | `ceil(chunkCount / 8)` bytes. Chunk i is bit `0x80 >> (i % 8)` of byte `i >> 3`, and unused trailing bits are 0 | Every peer, in full, when it joins the broadcast |
+| `HAVE` | 3 | chunk | empty | A peer that has just verified and stored a chunk |
+| `REQUEST` | 4 | chunk | empty | A peer asking for one chunk |
+| `CANCEL` | 5 | chunk | empty | A peer that no longer needs a requested chunk |
+| `REJECT` | 6 | chunk | empty | A peer that can't serve a `REQUEST` |
+| `DONE` | 7 | 0 | empty | A peer that holds every chunk |
+| `HASHES` | 8 | first chunk | n × 32-byte SHA-256 digests of chunks `index … index+n−1`, with 1 ≤ n ≤ 2048 | The broadcaster only, directly to each receiver |
+
+**Shape** (`decodeSwarmMessage` throws `FrameError`): `HAVE`/`REQUEST`/`CANCEL`/`REJECT`/`DONE` with a payload, `DONE`/`BITFIELD` with a non-zero index, and a `HASHES` payload that isn't 1–2048 whole digests.
+
+**Rules** (`validateSwarmMessage` returns a drop reason):
+- A message whose `transferId` isn't the current transfer's is dropped.
+- An index ≥ `chunkCount`, a `PIECE` of the wrong length, a `BITFIELD` of the wrong length or with trailing bits set, or a `HASHES` run past the last chunk is dropped.
+- `MANIFEST` and `HASHES` are accepted only when they come straight from the broadcaster's `peerId`, never when another peer passes them on. For a hash index that already has one, the first hash wins.
+- The broadcaster hashes each chunk the first time it reads it, and sends that run's `HASHES` to every receiver **before** any of the run's chunks go out to anyone. This adds 32 bytes per 64 KiB chunk (about 0.05%).
+- A receiver checks every `PIECE` against its hash before storing, announcing or passing it on, and sends `HAVE` only for verified chunks. A chunk that fails is dropped, requested again from another peer and counted against its sender.
+- A `PIECE` whose hash hasn't arrived yet is held unverified (64 at most; past that it is dropped and requested again). When its hash arrives it is accepted or rejected.
