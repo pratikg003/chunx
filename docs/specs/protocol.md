@@ -23,7 +23,8 @@ Every message is a JSON object with a `type` field.
 | S→C | `SESSION_CREATED` | `code` | |
 | S→C | `JOINED` | `peerId`, `peers: string[]`, `broadcastHolder: string \| null` | Your own ID, the IDs of the members already there, and who holds the lock |
 | S→C | `PEER_JOINED` / `PEER_LEFT` | `peerId` | Sent to every other member when someone joins, or when their socket closes |
-| S→C | `SESSION_NOT_FOUND`, `SESSION_FULL` | — | Full means the session already has `MAX_PEERS` members |
+| S→C | `SESSION_NOT_FOUND` | — | |
+| S→C | `SESSION_FULL` | `max: number` | The session already has `max` (`MAX_PEERS`) members |
 | S→C | `OFFER` / `ANSWER` | `from`, `sdp` | |
 | S→C | `ICE_CANDIDATE` | `from`, `candidate` | |
 | S→C | `BROADCAST_GRANTED` | — | To the claimer |

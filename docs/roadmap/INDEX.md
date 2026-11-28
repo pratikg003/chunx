@@ -35,4 +35,4 @@ There is no separate encryption layer: WebRTC's DTLS already encrypts transfers 
 | 2.5 | [Scheduler and peer selection](phase-2-mesh/2.5-scheduler.md) | 2.4 | done |
 | 2.6 | [Broadcast integration](phase-2-mesh/2.6-broadcast-integration.md) | 2.2, 2.3, 2.5 | done |
 | 2.7 | [Churn and resilience](phase-2-mesh/2.7-churn-and-resilience.md) | 2.6 | done |
-| 2.8 | [Broadcast UX and README](phase-2-mesh/2.8-broadcast-ux.md) | 2.7 | todo |
+| 2.8 | [Broadcast UX and README](phase-2-mesh/2.8-broadcast-ux.md) | 2.7 | done |

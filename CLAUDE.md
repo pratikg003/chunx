@@ -25,7 +25,7 @@ pnpm build && pnpm start
 pnpm lint                   # eslint (next core-web-vitals + typescript configs)
 npx tsc --noEmit            # typecheck
 pnpm test                   # vitest run (happy-dom env, lib/**/*.test.ts)
-pnpm e2e                    # Playwright: 1:1 transfer, 1→3 broadcast (also with a receiver or the sender leaving), 4-peer mesh, OPFS chunk store; starts its own servers (ports 8091/3100)
+pnpm e2e                    # Playwright: 1:1 transfer, 1→3 broadcast (also with a receiver or the sender leaving), 4-peer mesh, OPFS chunk store, full/unknown session messages; starts its own servers (ports 8091/3100)
 E2E_LARGE=1 pnpm e2e        # also runs the ~100 MB flow-control transfer
 pnpm exec playwright install chromium   # once, before the first e2e run
 ```
