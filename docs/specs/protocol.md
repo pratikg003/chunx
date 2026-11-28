@@ -5,7 +5,7 @@ Chunx speaks two protocols:
 - **Signaling**: JSON over a WebSocket to the signaling server. It sets up sessions and relays SDP and ICE.
 - **DataChannel**: peer to peer over one ordered, reliable `RTCDataChannel` (label `chunx-transfer`). It carries JSON control messages and binary chunk frames. The server never sees this traffic.
 
-Version 2 replaces v1. In v1 the sender sent a JSON `FILE_START`, then raw 64 KB chunks with no header, then `FILE_END`. There is no compatibility with v1: a v2 receiver ignores `FILE_START` and drops frames it can't decode.
+Version 2 replaces v1. In v1 the sender sent a JSON `FILE_START`, then raw 64 KB chunks with no header, then `FILE_END`. There is no compatibility with v1: a v2 peer ignores `FILE_START` and drops frames it can't decode. (The interim v2 1:1 path, `MANIFEST` + `CHUNK` frames in order + `FILE_END`/`FILE_CANCEL`, was replaced by the broadcast flow in §2.3.)
 
 ## 1. Signaling (WebSocket, JSON text)
 
@@ -57,17 +57,16 @@ Session flow (full mesh, `client/lib/peerManager.ts`):
 String messages are JSON control messages. `ArrayBuffer` messages are binary frames. `client/lib/peerConnection.ts` tells them apart by type.
 
 ### 2.1 Control messages (JSON text)
-The types are in `client/lib/types.ts` (`DataChannelControlMessage`). `transferId` is 16 random bytes from `crypto.getRandomValues`, written as 32 lowercase hex chars (`newTransferId()` in `client/lib/frame.ts`).
+The types are in `client/lib/types.ts` (`DataChannelControlMessage`). `transferId` is 16 random bytes from `crypto.getRandomValues`, written as 32 lowercase hex chars (`newTransferId()` in `client/lib/frame.ts`). A string that isn't JSON is ignored.
 
 | Direction | `type` | Fields |
 |---|---|---|
-| sender → receiver | `MANIFEST` | `transferId`, `name`, `size` (bytes), `mimeType`, `chunkSize`, `chunkCount` |
-| sender → receiver | `FILE_END` | `transferId` |
-| receiver → sender | `FILE_CANCEL` | `transferId`, `reason: 'declined' \| 'failed'` |
+| broadcaster → each receiver | `MANIFEST` | `transferId`, `name`, `size` (bytes), `mimeType`, `chunkSize`, `chunkCount` |
+| receiver → every peer, or broadcaster → each receiver | `LEAVE` | `transferId` |
 
-A transfer is: `MANIFEST`, then the frames for chunks `0 … chunkCount-1` in order, then `FILE_END`. `chunkCount = ceil(size / chunkSize)`, so an empty file has zero frames.
+`chunkCount = ceil(size / chunkSize)`, so an empty file has zero chunks. `parseManifest` (`swarm/protocol.ts`) accepts a manifest only if `transferId` is 32 hex chars, `name`/`mimeType` are strings, `size` is a safe integer ≥ 0, `chunkSize` is > 0, and `chunkCount` matches.
 
-The receiver sends `FILE_CANCEL` when the user cancels the save picker (`declined`), or when the transfer fails validation or a disk write fails (`failed`). The sender stops sending and shows the result. A cancel can arrive after the sender has finished; the sender still relabels its "sent" state.
+`LEAVE` from a receiver means it is out of that transfer: it declined, or its storage failed. Peers drop it from the transfer, and the broadcaster stops waiting for its `DONE`. `LEAVE` from the broadcaster means it cancelled the broadcast.
 
 ### 2.2 Binary frame
 
@@ -81,29 +80,27 @@ All integers are big-endian. The header is 22 bytes. `client/lib/frame.ts` imple
 | 18 | 4 | chunkIndex | u32, zero-based (for swarm frames: see §2.4) |
 | 22 | n | payload | For CHUNK: bytes `[chunkIndex·chunkSize, …)` of the file |
 
-Frame types: `1` CHUNK, `2` BITFIELD, `3` HAVE, `4` REQUEST, `5` CANCEL, `6` REJECT, `7` DONE, `8` HASHES. The 1:1 transfer uses only CHUNK; `fileReceiver.ts` drops every other type. Types 2–8 are the mesh broadcast messages (§2.4).
+Frame types: `1` CHUNK, `2` BITFIELD, `3` HAVE, `4` REQUEST, `5` CANCEL, `6` REJECT, `7` DONE, `8` HASHES. They are the broadcast messages in §2.4; CHUNK carries a `PIECE`.
 
 `decodeFrame` throws `FrameError` if a frame is shorter than 22 bytes, has another version, or has an unknown frame type.
 
-Size: `chunkSize` is 64 KiB (`CHUNK_SIZE` in `client/lib/transferConstants.ts`), so a frame is at most 65 558 bytes. That is well under the SCTP message limit in current browsers (256 KiB or more). The sender applies backpressure: it pauses when `bufferedAmount` > 1 MiB and resumes on `bufferedamountlow` (256 KiB). The thresholds are `BUFFER_PAUSE_THRESHOLD` / `BUFFER_RESUME_THRESHOLD` in the same file; the mesh `Uploader` uses them too.
+Size: `chunkSize` is 64 KiB (`CHUNK_SIZE` in `client/lib/transferConstants.ts`), so a frame is at most 65 558 bytes. That is well under the SCTP message limit in current browsers (256 KiB or more). Whoever serves chunks applies backpressure: it stops when `bufferedAmount` (plus the chunks it is still reading) is over 1 MiB, and resumes on `bufferedamountlow` (256 KiB). The thresholds are `BUFFER_PAUSE_THRESHOLD` / `BUFFER_RESUME_THRESHOLD` in the same file, used by the swarm `Uploader`/`PieceServer` and `swarm/channel.ts`.
 
-### 2.3 Receiver rules (`client/lib/fileReceiver.ts`)
-- **MANIFEST:**
-  - It is accepted only if `transferId` is 32 hex chars, `size` is an integer ≥ 0, `chunkSize` is > 0, and `chunkCount === ceil(size / chunkSize)`. Otherwise it is ignored.
-  - A valid manifest starts a new current transfer and replaces any unfinished one.
-- **Frames:**
-  - Frames that fail to decode, or whose `transferId` isn't the current transfer's, are dropped.
-  - Frames of a declined or failed transfer are dropped silently.
-  - A frame for the current transfer fails it if its index isn't the next expected one, or its payload length isn't `min(chunkSize, size − index·chunkSize)`.
-- **FILE_END:**
-  - It is ignored unless its `transferId` matches the current transfer.
-  - If fewer than `chunkCount` frames have arrived, the transfer fails; otherwise the file is finalized.
-- A failure discards the data (it aborts the native file or drops the blob chunks) and sends `FILE_CANCEL` with `failed`. No partial file is saved.
+### 2.3 Broadcast flow (`client/lib/swarm/session.ts`)
+A file always goes out as a broadcast; a 1:1 transfer is a broadcast to one receiver. Only one broadcast runs per session at a time (the signaling lock, §1).
 
-There is no whole-file hash. DTLS already protects 1:1 transfers, and mesh transfers add per-chunk hashes (§2.4).
+1. **Claim.** The broadcaster sends `BROADCAST_CLAIM`. On `BROADCAST_GRANTED`, the receivers are the peers whose DataChannel is open at that moment. Each one gets `MANIFEST`, then a full `BITFIELD`. With no receivers, the lock is released at once.
+2. **Join.** Every member receives automatically. A `MANIFEST` starts a receive run if no run is active and the lock holder is unknown or is the manifest's sender. The receiver creates its chunk store, then sends its (empty) `BITFIELD` to every connected peer. A receiver adds another receiver to the transfer when that peer's `BITFIELD` arrives; before that it ignores the peer's frames.
+3. **Early frames.** A frame for an unknown transfer that arrives while no run is active is buffered (1024 frames at most). The buffer is replayed when that transfer's `MANIFEST` arrives, and cleared when any run starts. This covers another receiver's `BITFIELD` overtaking the broadcaster's `MANIFEST` on a different channel.
+4. **Transfer.** The swarm messages and rules of §2.4.
+5. **Done.** A receiver holding every chunk sends `DONE` to its peers and exports the file (a download, or a file the user picked). It keeps serving chunks until the broadcast ends.
+6. **End.** Once every receiver has sent `DONE` or `LEAVE`, or dropped its channel, the broadcaster sends `BROADCAST_RELEASE`. A receive run ends when the lock changes away from its broadcaster (`BROADCAST_STATE`), on `LEAVE` from the broadcaster, or when the broadcaster's channel closes. A receiver whose file is incomplete then discards it. A complete one releases its store after the export.
+7. **Cancel.** The broadcaster sends `LEAVE` to each receiver and `BROADCAST_RELEASE`. The in-band `LEAVE` follows the `MANIFEST` on the same ordered channel, so a receiver can't miss the cancel even if `BROADCAST_STATE` reaches it before the `MANIFEST`.
+
+Peers leaving mid-broadcast are only removed. There are no retries, timeouts or late joiners yet (roadmap 2.7).
 
 ### 2.4 Swarm messages (mesh broadcast)
-Not yet wired into the app (subphase 2.6). The code lives in `client/lib/swarm/`: `protocol.ts` handles encoding and checks, `verifier.ts` the hash checks, and `peerState.ts` keeps a record per remote peer.
+The code lives in `client/lib/swarm/`: `protocol.ts` handles encoding and checks, `verifier.ts` the hash checks, `peerState.ts` keeps a record per remote peer, and `sendRun.ts` / `receiveRun.ts` run the two sides.
 
 `MANIFEST` is the JSON control message from §2.1 (same fields; `parseManifest` validates it). Every other swarm message is a binary frame (§2.2) whose `chunkIndex` field holds the value in the **index** column:
 
@@ -124,7 +121,7 @@ Not yet wired into the app (subphase 2.6). The code lives in `client/lib/swarm/`
 - A message whose `transferId` isn't the current transfer's is dropped.
 - An index ≥ `chunkCount`, a `PIECE` of the wrong length, a `BITFIELD` of the wrong length or with trailing bits set, or a `HASHES` run past the last chunk is dropped.
 - `MANIFEST` and `HASHES` are accepted only when they come straight from the broadcaster's `peerId`, never when another peer passes them on. For a hash index that already has one, the first hash wins.
-- The broadcaster hashes each chunk the first time it reads it, and sends that run's `HASHES` to every receiver **before** any of the run's chunks go out to anyone. This adds 32 bytes per 64 KiB chunk (about 0.05%).
+- The broadcaster hashes chunks in runs of 64 (`HASH_RUN`), the first time a run is needed, and sends that run's `HASHES` to every receiver **before** any of the run's chunks go out to anyone. This adds 32 bytes per 64 KiB chunk (about 0.05%).
 - A receiver checks every `PIECE` against its hash before storing, announcing or passing it on, and sends `HAVE` only for verified chunks. A chunk that fails is dropped, requested again from another peer and counted against its sender.
 - A `PIECE` whose hash hasn't arrived yet is held unverified (64 at most; past that it is dropped and requested again). When its hash arrives it is accepted or rejected.
 
