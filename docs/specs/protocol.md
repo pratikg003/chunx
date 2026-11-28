@@ -85,7 +85,7 @@ Frame types: `1` CHUNK, `2` BITFIELD, `3` HAVE, `4` REQUEST, `5` CANCEL, `6` REJ
 
 `decodeFrame` throws `FrameError` if a frame is shorter than 22 bytes, has another version, or has an unknown frame type.
 
-Size: `chunkSize` is 64 KiB (`CHUNK_SIZE` in `client/lib/fileSender.ts`), so a frame is at most 65 558 bytes. That is well under the SCTP message limit in current browsers (256 KiB or more). The sender applies backpressure: it pauses when `bufferedAmount` > 1 MiB and resumes on `bufferedamountlow` (256 KiB).
+Size: `chunkSize` is 64 KiB (`CHUNK_SIZE` in `client/lib/transferConstants.ts`), so a frame is at most 65 558 bytes. That is well under the SCTP message limit in current browsers (256 KiB or more). The sender applies backpressure: it pauses when `bufferedAmount` > 1 MiB and resumes on `bufferedamountlow` (256 KiB). The thresholds are `BUFFER_PAUSE_THRESHOLD` / `BUFFER_RESUME_THRESHOLD` in the same file; the mesh `Uploader` uses them too.
 
 ### 2.3 Receiver rules (`client/lib/fileReceiver.ts`)
 - **MANIFEST:**
@@ -114,7 +114,7 @@ Not yet wired into the app (subphase 2.6). The code lives in `client/lib/swarm/`
 | `HAVE` | 3 | chunk | empty | A peer that has just verified and stored a chunk |
 | `REQUEST` | 4 | chunk | empty | A peer asking for one chunk |
 | `CANCEL` | 5 | chunk | empty | A peer that no longer needs a requested chunk |
-| `REJECT` | 6 | chunk | empty | A peer that can't serve a `REQUEST` |
+| `REJECT` | 6 | chunk | empty | A peer that can't serve a `REQUEST`, or the broadcaster while seeding (below) |
 | `DONE` | 7 | 0 | empty | A peer that holds every chunk |
 | `HASHES` | 8 | first chunk | n × 32-byte SHA-256 digests of chunks `index … index+n−1`, with 1 ≤ n ≤ 2048 | The broadcaster only, directly to each receiver |
 
@@ -127,3 +127,10 @@ Not yet wired into the app (subphase 2.6). The code lives in `client/lib/swarm/`
 - The broadcaster hashes each chunk the first time it reads it, and sends that run's `HASHES` to every receiver **before** any of the run's chunks go out to anyone. This adds 32 bytes per 64 KiB chunk (about 0.05%).
 - A receiver checks every `PIECE` against its hash before storing, announcing or passing it on, and sends `HAVE` only for verified chunks. A chunk that fails is dropped, requested again from another peer and counted against its sender.
 - A `PIECE` whose hash hasn't arrived yet is held unverified (64 at most; past that it is dropped and requested again). When its hash arrives it is accepted or rejected.
+
+**Scheduling** (`swarm/scheduler.ts`, `swarm/uploader.ts`; these change no message formats):
+- Receivers request the rarest chunks first (at random for their first 4), keeping 2–32 requests open per peer, sized from that peer's throughput. They ask other receivers before the broadcaster. A non-broadcaster peer is asked only for chunks whose hash the receiver already holds, so nothing waits unverified.
+- A peer is never asked twice for the same chunk. A `REJECT` excludes that pair until some peer leaves.
+- Endgame: once the missing chunks are no more than the open requests, each is also asked of other holders. When the first verified copy arrives, `CANCEL` goes to the rest.
+- Requests are answered round-robin across peers, oldest first. A channel above 1 MiB `bufferedAmount` waits.
+- **Seeding:** until every chunk has gone out once, the broadcaster answers a `REQUEST` for a chunk it has already sent with `REJECT`, and the receiver fetches it from the peer that holds it. If the only peer that got a chunk leaves before anyone else holds it, the chunk counts as unsent again.

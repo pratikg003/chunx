@@ -63,7 +63,18 @@ The signaling URL lives only in `client/lib/config.ts` (`SIGNALING_URL`): `NEXT_
 - `swarm/` — the mesh broadcast protocol. It is pure and synchronous, and not wired in yet (2.6).
   - `protocol.ts`: `encodeSwarmMessage`/`decodeSwarmMessage`. Every message except the JSON `MANIFEST` is a binary frame with the standard header, and the u32 field holds the index or the first index. `parseManifest` validates a manifest. `validateSwarmMessage` returns a drop reason: wrong `transferId`, out of range, wrong `PIECE` length, a bad `BITFIELD`, or `HASHES` not from the sender.
   - `verifier.ts`: `ChunkVerifier` checks each chunk against the broadcaster's SHA-256. The caller hashes with the async `sha256()` first. It returns `ok`/`corrupt`/`held`/`dropped`; unverified chunks are held until `addHashes` releases them.
-  - `peerState.ts`: `RemotePeerState`, one per remote peer. It holds their bitfield, our outstanding requests with timestamps, their FIFO of requests to us, sliding-window throughput and a corrupt-chunk count. Time is always passed in as `now`.
+  - `peerState.ts`: `RemotePeerState`, one per remote peer. It holds their bitfield, our outstanding requests with timestamps, their FIFO of requests to us, sliding-window throughput and a corrupt-chunk count. Throughput divides by the time elapsed (at least 250 ms) until a full window has passed. Time is always passed in as `now`.
+  - `scheduler.ts`: `Scheduler` decides what a receiver requests.
+    - It is event-driven: call `schedule(now, canVerify)` after every BITFIELD, HAVE, DONE, PIECE or REJECT, and after a peer is added or removed.
+    - It owns the `RemotePeerState`s, so a peer's holdings change only through `applyBitfield`/`applyHave`/`applyDone`.
+    - Rarest chunks go first, and the first 4 are picked at random. Each peer keeps 2–32 requests open, sized from its throughput. Receivers are asked before the broadcaster.
+    - A non-broadcaster peer is asked only for chunks whose hash we hold.
+    - A (peer, chunk) pair is never asked twice: the exceptions are `onDropped`, and REJECTs, which are cleared on `removePeer`.
+    - Endgame duplicates requests, and `onReceived` returns the CANCELs.
+  - `uploader.ts`: `Uploader` answers REQUESTs round-robin across peers, oldest first within each, and skips channels above `BUFFER_PAUSE_THRESHOLD`. In broadcaster seeding mode it REJECTs a chunk it has already sent until every chunk has gone out once.
+  - `random.ts`: `createRng(seed)` (mulberry32). The scheduler takes a seeded RNG so runs are deterministic.
+  - `sim/`: a test-only discrete-event simulator (`runSimulation`). It drives the real Scheduler and Uploader with a per-node uplink, downlink and latency model. It reports finish times, the sender's upload ratio, and invariant `violations`. Its tests are the 2.5 acceptance checks.
+- `transferConstants.ts` — `CHUNK_SIZE` and the `bufferedAmount` pause/resume thresholds, shared by `fileSender.ts` and the swarm `Uploader`.
 
 ## Roadmap
 Planned work (connection verification, mesh broadcast) is specced in `docs/roadmap/`. For roadmap tasks read `docs/roadmap/INDEX.md` first and follow its session protocol; don't read other roadmap docs unless the subphase lists them.
