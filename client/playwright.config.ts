@@ -5,6 +5,18 @@ import { defineConfig, devices } from '@playwright/test'
 const SIGNALING_PORT = 8091
 const APP_PORT = 3100
 
+// E2E_PROD=1 tests production builds of both packages instead of the dev
+// servers. The client build goes to its own directory, because it has the test
+// signaling URL and the test hooks baked in.
+const PROD = !!process.env.E2E_PROD
+const signalingCommand = PROD
+    ? 'pnpm --dir ../signaling-server build && node ../signaling-server/dist'
+    : 'pnpm exec tsx ../signaling-server/src/index.ts'
+const appCommand = PROD
+    ? `pnpm exec next build && pnpm exec next start --port ${APP_PORT}`
+    : `pnpm exec next dev --port ${APP_PORT}`
+const prodEnv = { NEXT_DIST_DIR: '.next-e2e', NEXT_PUBLIC_E2E_HOOKS: '1' }
+
 export default defineConfig({
     testDir: 'e2e',
     fullyParallel: false,
@@ -16,20 +28,21 @@ export default defineConfig({
     use: {
         baseURL: `http://localhost:${APP_PORT}`,
         acceptDownloads: true,
+        trace: 'retain-on-failure',
     },
     projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
     webServer: [
         {
-            command: 'pnpm exec tsx ../signaling-server/src/index.ts',
+            command: signalingCommand,
             env: { PORT: String(SIGNALING_PORT) },
             url: `http://localhost:${SIGNALING_PORT}/health`,
             reuseExistingServer: false,
         },
         {
-            command: `pnpm exec next dev --port ${APP_PORT}`,
-            env: { NEXT_PUBLIC_SIGNALING_URL: `ws://localhost:${SIGNALING_PORT}` },
+            command: appCommand,
+            env: { NEXT_PUBLIC_SIGNALING_URL: `ws://localhost:${SIGNALING_PORT}`, ...(PROD ? prodEnv : {}) },
             url: `http://localhost:${APP_PORT}`,
-            timeout: 120_000,
+            timeout: PROD ? 300_000 : 120_000,
             reuseExistingServer: false,
         },
     ],

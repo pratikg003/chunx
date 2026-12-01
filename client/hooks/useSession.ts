@@ -81,8 +81,11 @@ export function useSession(code: string | undefined) {
     // Every member joins the same way; the PeerManager connects to the others.
     signaling.send({ type: 'JOIN_SESSION', code })
 
-    // For the e2e tests: counters and view of the current broadcast.
-    if (process.env.NODE_ENV !== 'production') (window as unknown as { __broadcast?: BroadcastSession }).__broadcast = broadcast
+    // For the e2e tests: counters and view of the current broadcast. The check
+    // is written out here so that normal production builds drop this code.
+    if (process.env.NODE_ENV !== 'production' || process.env.NEXT_PUBLIC_E2E_HOOKS === '1') {
+      (window as unknown as { __broadcast?: BroadcastSession }).__broadcast = broadcast
+    }
 
     let done = false
     const teardown = () => {
