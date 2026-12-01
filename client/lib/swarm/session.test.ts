@@ -429,18 +429,20 @@ describe('BroadcastSession', () => {
   })
 
   it('times out requests to a peer that stops sending chunks, and gets them elsewhere', async () => {
-    // p1 receives fine but never delivers a PIECE to anyone.
-    const tuning = { ...FAST, scheduler: { ...FAST.scheduler, minTimeoutMs: 20, initialTimeoutMs: 40, maxTimeoutMs: 80 } }
+    // p1 receives fine but never delivers a PIECE to anyone. Small pipelines and
+    // many chunks keep the transfer longer than the timeout; otherwise the
+    // endgame gets p1's chunks elsewhere and cancels the requests first.
+    const tuning = { ...FAST, scheduler: { ...FAST.scheduler, minTimeoutMs: 20, initialTimeoutMs: 40, maxTimeoutMs: 80, maxPipeline: 2 } }
     const { sessions } = network(4, (from) => (from === 'p1' ? { swallow: isPiece } : { delayMs: 2 }), { tuning })
     const [sender, , ...others] = sessions
-    const { file, bytes } = seededFile(32 * CHUNK_SIZE)
+    const { file, bytes } = seededFile(128 * CHUNK_SIZE)
     sender.startBroadcast(file)
     const handles = await saveAll(sessions.slice(1))
 
     await vi.waitFor(() => expect(sendView(sender).phase).toBe('sent'), WAIT)
     expect(others.reduce((n, s) => n + s.stats!.timeouts, 0)).toBeGreaterThan(0)
     for (const h of handles) expect(await sameBytes(h.written[0], bytes)).toBe(true)
-  })
+  }, 15_000)
 
   it('turns away a peer that arrives after the sender left, and answers its broadcast with LEAVE', async () => {
     const { lock, sessions, leave, join } = network(
