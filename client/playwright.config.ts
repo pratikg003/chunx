@@ -30,6 +30,9 @@ export default defineConfig({
         baseURL: `http://localhost:${APP_PORT}`,
         acceptDownloads: true,
         trace: 'retain-on-failure',
+        // The stylesheet imports Google Fonts. Fail those lookups at once, so a slow
+        // answer can't hold up a page's load event.
+        launchOptions: { args: ['--host-resolver-rules=MAP fonts.googleapis.com ~NOTFOUND, MAP fonts.gstatic.com ~NOTFOUND'] },
     },
     projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
     webServer: [
