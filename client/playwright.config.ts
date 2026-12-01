@@ -22,7 +22,8 @@ export default defineConfig({
     fullyParallel: false,
     workers: 1,
     retries: 0,
-    reporter: 'list',
+    // On GitHub Actions, failures also show up as annotations on the run.
+    reporter: process.env.GITHUB_ACTIONS ? [['list'], ['github']] : 'list',
     // The first `next dev` compile of a page is slow.
     timeout: 120_000,
     use: {
