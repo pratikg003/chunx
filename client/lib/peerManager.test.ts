@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PeerRole, PeerSignal } from './peerConnection'
 import { PeerManager, type PeerLink, type SignalingLike } from './peerManager'
 import type { ClientMessage, ServerMessage } from './types'
@@ -253,15 +253,76 @@ describe('clean-up', () => {
     expect(linkTo('a')!.closed).toBe(false)
   })
 
-  it('drops a peer whose handshake throws', async () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: [], broadcastHolder: null })
-    signaling.deliver({ type: 'PEER_JOINED', peerId: 'b' })
-    const handleOffer = vi.spyOn(FakeLink.prototype, 'handleOffer').mockRejectedValueOnce(new Error('bad sdp'))
-    signaling.deliver({ type: 'OFFER', from: 'b', sdp: SDP })
-    await flush()
-    handleOffer.mockRestore()
-    expect(manager.getPeers()[0].state).toBe('failed')
-    expect(linkTo('b')!.closed).toBe(true)
+  describe('answering an offer fails', () => {
+    let left: unknown[][]
+    /** Runs `impl` instead of the next handleOffer() call. */
+    const nextOffer = (impl: (this: FakeLink) => Promise<void>) =>
+      vi.spyOn(FakeLink.prototype, 'handleOffer').mockImplementationOnce(impl)
+    const answers = () => signaling.sent.filter((m) => m.type === 'ANSWER')
+
+    beforeEach(() => {
+      left = []
+      manager.onPeerLeft((...args) => left.push(args))
+      signaling.deliver({ type: 'JOINED', peerId: 'me', peers: [], broadcastHolder: null })
+      signaling.deliver({ type: 'PEER_JOINED', peerId: 'b' })
+    })
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('answers once more on a new connection, with the candidates so far', async () => {
+      nextOffer(() => Promise.reject(new Error('no identity')))
+      signaling.deliver({ type: 'ICE_CANDIDATE', from: 'b', candidate: { candidate: 'early' } })
+      signaling.deliver({ type: 'OFFER', from: 'b', sdp: SDP })
+      signaling.deliver({ type: 'ICE_CANDIDATE', from: 'b', candidate: { candidate: 'during' } })
+      await flush()
+      signaling.deliver({ type: 'ICE_CANDIDATE', from: 'b', candidate: { candidate: 'after' } })
+
+      expect(links).toHaveLength(2)
+      const [first, second] = links
+      expect(first.closed).toBe(true)
+      expect(second.closed).toBe(false)
+      expect(second.offers).toEqual([SDP])
+      expect(second.candidates.map((c) => c.candidate)).toEqual(['early', 'during', 'after'])
+      expect(answers()).toHaveLength(1)
+
+      second.open()
+      expect(manager.getPeers()[0].state).toBe('connected')
+      expect(left).toEqual([])
+    })
+
+    it('drops the peer if the second attempt fails too', async () => {
+      vi.spyOn(FakeLink.prototype, 'handleOffer').mockRejectedValue(new Error('bad sdp'))
+      signaling.deliver({ type: 'OFFER', from: 'b', sdp: SDP })
+      await flush()
+
+      expect(links.map((l) => l.closed)).toEqual([true, true])
+      expect(manager.getPeers()[0].state).toBe('failed')
+      expect(left).toEqual([['b', 'failed']])
+    })
+
+    it('does not retry once the ANSWER has gone out', async () => {
+      nextOffer(async function () {
+        this.sendSignal({ type: 'ANSWER', sdp: { type: 'answer', sdp: 'x' } })
+        throw new Error('bad candidate')
+      })
+      signaling.deliver({ type: 'OFFER', from: 'b', sdp: SDP })
+      await flush()
+
+      expect(links).toHaveLength(1)
+      expect(manager.getPeers()[0].state).toBe('failed')
+    })
+
+    it('does not retry for a peer that left meanwhile', async () => {
+      nextOffer(() => Promise.reject(new Error('no identity')))
+      signaling.deliver({ type: 'OFFER', from: 'b', sdp: SDP })
+      signaling.deliver({ type: 'PEER_LEFT', peerId: 'b' })
+      await flush()
+
+      expect(links).toHaveLength(1)
+      expect(manager.getPeers()).toEqual([])
+      expect(left).toEqual([['b', 'left']])
+    })
   })
 
   it('destroy closes every connection and stops listening', () => {
