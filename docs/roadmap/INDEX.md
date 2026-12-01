@@ -1,6 +1,6 @@
 # Roadmap index
 
-The two features being added are connection verification (Phase 1) and mesh broadcast (Phase 2). Phase 0 prepares the codebase for both. Each subphase is built in its own session.
+The two features being added are connection verification (Phase 1) and mesh broadcast (Phase 2). Phase 0 prepares the codebase for both. Phase 3 hardens the result for real users, fixing what a review after 2.8 found, most urgent first. Each subphase is built in its own session.
 
 There is no separate encryption layer: WebRTC's DTLS already encrypts transfers end to end. The [Phase 1 README](phase-1-verification/README.md) explains why.
 
@@ -36,3 +36,11 @@ There is no separate encryption layer: WebRTC's DTLS already encrypts transfers 
 | 2.6 | [Broadcast integration](phase-2-mesh/2.6-broadcast-integration.md) | 2.2, 2.3, 2.5 | done |
 | 2.7 | [Churn and resilience](phase-2-mesh/2.7-churn-and-resilience.md) | 2.6 | done |
 | 2.8 | [Broadcast UX and README](phase-2-mesh/2.8-broadcast-ux.md) | 2.7 | done |
+| 3.1 | [Build fix and CI](phase-3-hardening/3.1-build-and-ci.md) | 2.8 | done |
+| 3.2 | [Saving a finished file](phase-3-hardening/3.2-saving-a-finished-file.md) | 3.1 | todo |
+| 3.3 | [Signaling resilience](phase-3-hardening/3.3-signaling-resilience.md) | 3.1 | todo |
+| 3.4 | [Input limits and session access](phase-3-hardening/3.4-input-limits-and-access.md) | 3.1 | todo |
+| 3.5 | [Large files and sender failures](phase-3-hardening/3.5-large-files-and-sender-failures.md) | 3.1 | todo |
+| 3.6 | [Deployment](phase-3-hardening/3.6-deployment.md) | 3.3, 3.4 | todo |
+| 3.7 | [TURN relay (optional)](phase-3-hardening/3.7-turn-relay.md) | 3.6 | todo |
+| 3.8 | [Cross-browser pass and cleanup](phase-3-hardening/3.8-cross-browser-and-cleanup.md) | 3.2, 3.5 | todo |

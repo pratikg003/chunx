@@ -105,4 +105,5 @@ cd client
 pnpm test                   # unit tests
 pnpm exec playwright install chromium   # once
 pnpm e2e                    # end-to-end tests (starts its own servers)
+E2E_PROD=1 pnpm e2e         # same, against production builds
 ```

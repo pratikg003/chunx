@@ -51,7 +51,7 @@ Session flow (full mesh, `client/lib/peerManager.ts`):
 1. "Create" opens a temporary socket and sends `CREATE_SESSION`. It closes that socket when the code arrives; the empty session waits up to `SESSION_TTL_MS` for its first member.
 2. Every member (creator or joiner) then opens a fresh socket on `/session/[code]` and sends `JOIN_SESSION`. The `?role=` query parameter no longer affects connecting.
 3. The newest member connects to every peer in `JOINED.peers`: one `RTCPeerConnection` and one DataChannel per peer, and `OFFER { to }` to each. Older members wait for that newcomer's `OFFER` (they learn of it from `PEER_JOINED`) and reply `ANSWER` to its `from`. Each pair is started by exactly one side, so offers never cross. ICE candidates that arrive before the offer are kept until it does.
-4. `PEER_LEFT` closes and removes that peer's connection. A connection whose state becomes `failed` or `closed`, or whose DataChannel closes, is dropped without retry and listed as failed until the peer leaves. A peer dropped for sending bad chunks (§2.4) is closed and listed the same way. A member that reloads joins again with a new `peerId`, so it counts as a new peer.
+4. `PEER_LEFT` closes and removes that peer's connection. A connection whose state becomes `failed` or `closed`, or whose DataChannel closes, is dropped without retry and listed as failed until the peer leaves. Only answering an offer is tried again, once, and only if it failed before the `ANSWER` was sent: a new connection then answers the same `OFFER`. A peer dropped for sending bad chunks (§2.4) is closed and listed the same way. A member that reloads joins again with a new `peerId`, so it counts as a new peer.
 
 ## 2. DataChannel
 
