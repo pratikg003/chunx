@@ -1,4 +1,5 @@
 import { test, expect, type BrowserContext, type Page } from '@playwright/test'
+import { gotoHome } from './helpers'
 
 /** Every peer row on `page`, as peerId → verification code (once all are connected). */
 async function codesOn(page: Page, expectedPeers: number): Promise<Map<string, string>> {
@@ -25,7 +26,7 @@ test('four peers form a full mesh with matching verification codes', async ({ br
         const creatorCtx = await browser.newContext()
         contexts.push(creatorCtx)
         const creator = await creatorCtx.newPage()
-        await creator.goto('/')
+        await gotoHome(creator)
         await creator.getByRole('button', { name: 'Create session' }).click()
         await creator.waitForURL(/\/session\/\w{5}\?role=initiator/)
         const code = new URL(creator.url()).pathname.split('/').pop()!

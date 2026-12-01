@@ -1,6 +1,6 @@
 import { stat, writeFile } from 'node:fs/promises'
 import { test, expect, type Browser, type TestInfo } from '@playwright/test'
-import { removeSavePicker, seededBytes, sha256File } from './helpers'
+import { gotoHome, removeSavePicker, seededBytes, sha256File } from './helpers'
 
 /**
  * Initiator creates a session and broadcasts to the one answerer that joins.
@@ -22,13 +22,13 @@ async function transfer(browser: Browser, size: number, testInfo: TestInfo) {
         const receiver = await receiverCtx.newPage()
 
         // Sender creates the session.
-        await sender.goto('/')
+        await gotoHome(sender)
         await sender.getByRole('button', { name: 'Create session' }).click()
         await sender.waitForURL(/\/session\/\w{5}\?role=initiator/)
         const code = new URL(sender.url()).pathname.split('/').pop()!
 
         // Receiver joins with the code.
-        await receiver.goto('/')
+        await gotoHome(receiver)
         expect(await receiver.evaluate(() => 'showSaveFilePicker' in window)).toBe(false)
         await receiver.getByPlaceholder('ENTER CODE').fill(code)
         await receiver.getByRole('button', { name: 'Join' }).click()

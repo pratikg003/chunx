@@ -3,6 +3,21 @@ import { createReadStream } from 'node:fs'
 import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test'
 
 /**
+ * Opens the home page and waits until React has hydrated it. The page is
+ * prerendered, so before that a click does nothing and typed text is lost.
+ */
+export async function gotoHome(page: Page) {
+    await page.goto('/')
+    const input = page.getByPlaceholder('ENTER CODE')
+    await expect(async () => {
+        await input.fill('')
+        await input.fill('X')
+        await expect(page.getByRole('button', { name: 'Join' })).toBeEnabled({ timeout: 500 })
+    }).toPass({ timeout: 20_000 })
+    await input.fill('')
+}
+
+/**
  * `n` members in one session, each in its own browser context (downloads
  * instead of a save picker), all connected to each other. Page 0 created it.
  * Close the contexts when done.
@@ -17,7 +32,7 @@ export async function openSession(browser: Browser, n: number): Promise<{ contex
         pages.push(await ctx.newPage())
     }
     const [creator, ...others] = pages
-    await creator.goto('/')
+    await gotoHome(creator)
     await creator.getByRole('button', { name: 'Create session' }).click()
     await creator.waitForURL(/\/session\/\w{5}\?role=initiator/)
     const code = new URL(creator.url()).pathname.split('/').pop()!
