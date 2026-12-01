@@ -174,12 +174,12 @@ export class OpfsChunkStore implements ChunkStore {
   }
 
   async get(index: number): Promise<Uint8Array> {
-    if (this.state === 'closed') throw new ChunkStoreError('store is closed')
+    if (this.isClosed()) throw new ChunkStoreError('store is closed')
     const length = expectedChunkLength(this.meta, index)
     if (!this.bits.has(index)) throw new ChunkStoreError(`chunk ${index} is not held`)
     // Once the worker has closed the file, only the sealed File can read it.
     if (this.sealing) await this.sealing
-    if (this.state === 'closed') throw new ChunkStoreError('store is closed')
+    if (this.isClosed()) throw new ChunkStoreError('store is closed')
     if (this.sealedFile) {
       const start = index * this.meta.chunkSize
       return new Uint8Array(await this.sealedFile.slice(start, start + length).arrayBuffer())
@@ -192,7 +192,7 @@ export class OpfsChunkStore implements ChunkStore {
   }
 
   bitfield(): Uint8Array {
-    if (this.state === 'closed') throw new ChunkStoreError('store is closed')
+    if (this.isClosed()) throw new ChunkStoreError('store is closed')
     return this.bits.toBytes()
   }
 
@@ -206,7 +206,7 @@ export class OpfsChunkStore implements ChunkStore {
    * handle export. abort() deletes it.
    */
   async export(target: ExportTarget): Promise<void> {
-    if (this.state === 'closed') throw new ChunkStoreError('store is closed')
+    if (this.isClosed()) throw new ChunkStoreError('store is closed')
     if (!this.bits.isComplete()) throw new ChunkStoreError('cannot export an incomplete file')
 
     if (this.state === 'open') {
@@ -224,7 +224,7 @@ export class OpfsChunkStore implements ChunkStore {
         }
       })()
       await this.sealing
-      if (this.state === 'closed') throw new ChunkStoreError('store is closed')
+      if (this.isClosed()) throw new ChunkStoreError('store is closed')
     }
     // A disk-backed slice: the file is never copied into memory.
     const blob = this.sealedFile!.slice(0, this.meta.size, this.meta.mimeType)
@@ -296,6 +296,11 @@ export class OpfsChunkStore implements ChunkStore {
   private failAll(err: Error) {
     for (const p of this.pending.values()) p.reject(err)
     this.pending.clear()
+  }
+
+  /** A method, so TypeScript doesn't narrow `state` across an await. */
+  private isClosed(): boolean {
+    return this.state === 'closed'
   }
 
   private assertState(expected: State) {
