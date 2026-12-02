@@ -79,3 +79,41 @@ export function removeSavePicker() {
     delete w.showSaveFilePicker
     delete (Window.prototype as unknown as Record<string, unknown>).showSaveFilePicker
 }
+
+/** What `stubSavePicker` recorded once the file was written and closed. */
+export interface SavedFile {
+    name: string | undefined
+    size: number
+    sha256: string
+    /** The picker was called with transient user activation, as a real one requires. */
+    activated: boolean
+}
+
+/**
+ * Init script: replaces showSaveFilePicker with a stub whose handle collects
+ * what is written. On close it hashes the bytes in the page and stores the
+ * result as `window.__saved` (a `SavedFile`), so megabytes never cross into
+ * the test.
+ */
+export function stubSavePicker() {
+    const w = window as unknown as Record<string, unknown>
+    w.showSaveFilePicker = async (opts?: { suggestedName?: string }) => {
+        const activated = navigator.userActivation?.isActive ?? false
+        return {
+            async createWritable() {
+                const parts: Blob[] = []
+                return {
+                    async write(data: Blob) {
+                        parts.push(data)
+                    },
+                    async close() {
+                        const bytes = await new Blob(parts).arrayBuffer()
+                        const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+                        const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')
+                        w.__saved = { name: opts?.suggestedName, size: bytes.byteLength, sha256, activated }
+                    },
+                }
+            },
+        }
+    }
+}

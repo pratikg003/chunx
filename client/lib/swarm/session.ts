@@ -69,6 +69,8 @@ export type ReceiveView = {
   peers: number
   /** The broadcaster left; finishing with the other receivers. */
   orphaned: boolean
+  /** Still exchanging chunks with the swarm (others may fetch from us). */
+  serving: boolean
   /** Orphaned, and some missing chunk is held by nobody still here: it can't finish. */
   stalled: boolean
   /** The other members of our swarm (the broadcaster as `sending`), and those who left it. */
@@ -382,7 +384,7 @@ export class BroadcastSession {
     }
     return {
       role: 'receive', phase: run.phase, fileName: run.manifest.name, size: run.manifest.size,
-      progress: run.progress, senderId: run.senderId, peers: run.peerCount, orphaned: run.orphaned,
+      progress: run.progress, senderId: run.senderId, peers: run.peerCount, orphaned: run.orphaned, serving: run.serving,
       stalled: run.stalled, members: run.members, group: run.group,
       saved: run.saved, saving: run.saving, saveError: run.saveError,
       memoryWarning: run.memoryWarning, error: run.error,

@@ -16,6 +16,8 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
 interface Props {
   view: BroadcastView
+  /** Some peer is connected. Without one there's nobody to send to, but a transfer's card still shows. */
+  connected: boolean
   /** Sending is off (e.g. a verification code didn't match). */
   sendDisabled: boolean
   canSave: boolean
@@ -26,7 +28,7 @@ interface Props {
 }
 
 /** Pick a file to broadcast, and the state of the current broadcast. */
-export function BroadcastPanel({ view, sendDisabled, canSave, onFile, onCancel, onDecline, onSave }: Props) {
+export function BroadcastPanel({ view, connected, sendDisabled, canSave, onFile, onCancel, onDecline, onSave }: Props) {
   const t = view.transfer
   const ownBusy = t?.role === 'send' && (t.phase === 'claiming' || t.phase === 'sending')
   // Finishing without the sender keeps serving the others, even once complete.
@@ -42,7 +44,7 @@ export function BroadcastPanel({ view, sendDisabled, canSave, onFile, onCancel, 
         </p>
       )}
 
-      <DropZone onFileSelected={onFile} disabled={sendDisabled || ownBusy || receiving || !!otherHolder} />
+      {connected && <DropZone onFileSelected={onFile} disabled={sendDisabled || ownBusy || receiving || !!otherHolder} />}
 
       {t?.role === 'send' && <SendCard t={t} onCancel={onCancel} />}
       {t?.role === 'receive' && <ReceiveCard t={t} view={view} canSave={canSave} onDecline={onDecline} onSave={onSave} />}

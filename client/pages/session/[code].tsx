@@ -1,9 +1,11 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/router'
 import { SearchX, Users } from 'lucide-react'
 import { useSession, type SessionError } from '@/hooks/useSession'
 import { BroadcastPanel } from '@/components/BroadcastPanel'
+import { Modal } from '@/components/Modal'
 import { PeerList, VerifyStatus } from '@/components/PeerList'
+import { leaveWarning } from '@/lib/leaveWarning'
 
 export default function SessionPage() {
     const router = useRouter()
@@ -24,16 +26,65 @@ export default function SessionPage() {
     const anyMismatch = Object.values(verify).includes('mismatched')
 
     // -------------------------------------------------------------------------
+    // Leaving: ask first while it would lose a file or strand the receivers
+    // -------------------------------------------------------------------------
+
+    const warning = leaveWarning(broadcast)
+    const mustAsk = warning !== null
+    const warningRef = useRef(warning)
+    useEffect(() => {
+        warningRef.current = warning
+    }, [warning])
+    const [confirmLeave, setConfirmLeave] = useState<string | null>(null)
+
+    function leaveNow() {
+        setConfirmLeave(null)
+        session.leave()
+        router.push('/')
+    }
+
+    function requestLeave() {
+        if (warning) setConfirmLeave(warning)
+        else leaveNow()
+    }
+
+    // Closing or reloading the tab: the browser's own prompt.
+    useEffect(() => {
+        if (!mustAsk) return
+        const onBeforeUnload = (e: BeforeUnloadEvent) => {
+            e.preventDefault()
+            e.returnValue = ''
+        }
+        window.addEventListener('beforeunload', onBeforeUnload)
+        return () => window.removeEventListener('beforeunload', onBeforeUnload)
+    }, [mustAsk])
+
+    // The browser's Back button: the URL has already changed when Next sees
+    // it, so step forward again (ignoring that pop too) and ask in the page.
+    useEffect(() => {
+        if (!mustAsk) return
+        let undoing = false
+        router.beforePopState(() => {
+            if (undoing) {
+                undoing = false
+                return false
+            }
+            undoing = true
+            window.history.go(1)
+            setConfirmLeave(warningRef.current)
+            return false
+        })
+        return () => router.beforePopState(() => true)
+    }, [mustAsk, router])
+
+    // -------------------------------------------------------------------------
     // Render
     // -------------------------------------------------------------------------
 
     return (
         <main className="w-full max-w-150 mx-auto p-4 sm:p-8 relative z-20">
             <button
-                onClick={() => {
-                    session.leave()
-                    router.push('/')
-                }}
+                onClick={requestLeave}
                 className="mb-6 px-4 py-2 text-sm font-medium text-white bg-neutral-800 hover:bg-neutral-700 rounded-lg transition-colors"
             >
                 ← Back to Home
@@ -116,16 +167,14 @@ export default function SessionPage() {
                                 broadcast={broadcast}
                                 verify={verify}
                                 onVerifyChange={(peerId, status) => setVerify(prev => ({ ...prev, [peerId]: status }))}
-                                onDisconnect={() => {
-                                    session.leave()
-                                    router.push('/')
-                                }}
+                                onDisconnect={requestLeave}
                             />
                         )}
 
-                        {view === 'connected' && (
+                        {(view === 'connected' || broadcast.transfer) && (
                             <BroadcastPanel
                                 view={broadcast}
+                                connected={view === 'connected'}
                                 sendDisabled={anyMismatch}
                                 canSave={session.canSave}
                                 onFile={session.startBroadcast}
@@ -137,6 +186,16 @@ export default function SessionPage() {
                     </>}
                 </div>
             </div>
+            {confirmLeave && (
+                <Modal
+                    title="Leave this session?"
+                    message={confirmLeave}
+                    onClose={() => setConfirmLeave(null)}
+                    onConfirm={leaveNow}
+                    cancelLabel="Stay"
+                    confirmLabel="Leave anyway"
+                />
+            )}
         </main>
     )
 }

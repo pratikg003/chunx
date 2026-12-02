@@ -3,10 +3,15 @@ import { useEffect } from 'react'
 interface Props {
   title: string
   message: string
+  /** Escape, a click outside, "Got it", or the cancel button. */
   onClose: () => void
+  /** With a confirm action, the modal asks: a cancel and a confirm button. */
+  onConfirm?: () => void
+  confirmLabel?: string
+  cancelLabel?: string
 }
 
-export function Modal({ title, message, onClose }: Props) {
+export function Modal({ title, message, onClose, onConfirm, confirmLabel = 'OK', cancelLabel = 'Cancel' }: Props) {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose()
@@ -21,6 +26,9 @@ export function Modal({ title, message, onClose }: Props) {
       className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[9999] animate-in fade-in duration-200"
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         onClick={(e) => e.stopPropagation()}
         className="bg-neutral-900 border border-neutral-700/50 rounded-2xl p-8 pb-6 max-w-sm w-[90%] shadow-2xl text-center animate-in zoom-in-95 duration-200"
       >
@@ -36,13 +44,31 @@ export function Modal({ title, message, onClose }: Props) {
           {message}
         </p>
         
-        <button
-          onClick={onClose}
-          autoFocus
-          className="w-full py-3 bg-primary hover:bg-blue-500 text-white font-medium rounded-xl transition-all shadow-[0_0_20px_-5px_rgba(37,99,235,0.4)]"
-        >
-          Got it
-        </button>
+        {onConfirm ? (
+          <div className="flex gap-3">
+            <button
+              onClick={onClose}
+              autoFocus
+              className="flex-1 py-3 bg-primary hover:bg-blue-500 text-white font-medium rounded-xl transition-all shadow-[0_0_20px_-5px_rgba(37,99,235,0.4)]"
+            >
+              {cancelLabel}
+            </button>
+            <button
+              onClick={onConfirm}
+              className="flex-1 py-3 bg-neutral-800 hover:bg-red-900/60 text-red-300 font-medium rounded-xl transition-colors"
+            >
+              {confirmLabel}
+            </button>
+          </div>
+        ) : (
+          <button
+            onClick={onClose}
+            autoFocus
+            className="w-full py-3 bg-primary hover:bg-blue-500 text-white font-medium rounded-xl transition-all shadow-[0_0_20px_-5px_rgba(37,99,235,0.4)]"
+          >
+            Got it
+          </button>
+        )}
       </div>
     </div>
   )

@@ -56,6 +56,11 @@ async function transfer(browser: Browser, size: number, testInfo: TestInfo) {
         expect((await stat(receivedPath)).size).toBe(size)
         expect(await sha256File(receivedPath)).toBe(sentHash)
         await expect(sender.getByText('Successfully sent payload.bin')).toBeVisible()
+
+        // The result stays once the receiver has gone and nobody is connected.
+        await receiverCtx.close()
+        await expect(sender.locator('[data-testid=peer-row]')).toHaveCount(0, { timeout: 20_000 })
+        await expect(sender.getByText('Successfully sent payload.bin')).toBeVisible()
     } finally {
         await senderCtx.close()
         await receiverCtx.close()
