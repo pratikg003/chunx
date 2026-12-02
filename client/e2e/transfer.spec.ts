@@ -24,7 +24,7 @@ async function transfer(browser: Browser, size: number, testInfo: TestInfo) {
         // Sender creates the session.
         await gotoHome(sender)
         await sender.getByRole('button', { name: 'Create session' }).click()
-        await sender.waitForURL(/\/session\/\w{5}\?role=initiator/)
+        await sender.waitForURL(/\/session\/\w{6}\?role=initiator/)
         const code = new URL(sender.url()).pathname.split('/').pop()!
 
         // Receiver joins with the code.

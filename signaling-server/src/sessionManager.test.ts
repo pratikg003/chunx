@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
-import { GRACE_MS, MAX_PEERS, RESUME_QUEUE_MAX, SESSION_TTL_MS } from './config';
+import { GRACE_MS, MAX_PEERS, MAX_SESSIONS, RESUME_QUEUE_MAX, RESUME_QUEUE_MAX_BYTES, SESSION_TTL_MS } from './config';
 import {
     claimBroadcast,
     createSession,
@@ -51,17 +51,19 @@ describe('sessionManager', () => {
         vi.useRealTimers();
     });
 
-    it('creates an empty session with a 5-char code from the unambiguous alphabet', () => {
+    it('creates an empty session with a 6-char code from the unambiguous alphabet', () => {
         const code = createSession();
-        expect(code).toMatch(/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{5}$/);
+        expect(code).toMatch(/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/);
         expect(hasSession(code)).toBe(true);
     });
 
-    it('defaults to 8 peers, a 60 s TTL, a 15 s grace period and 256 held messages', () => {
+    it('defaults to 8 peers, a 60 s TTL, a 15 s grace period, 256 held messages (1 MB) and 10,000 sessions', () => {
         expect(MAX_PEERS).toBe(8);
         expect(SESSION_TTL_MS).toBe(60_000);
         expect(GRACE_MS).toBe(15_000);
         expect(RESUME_QUEUE_MAX).toBe(256);
+        expect(RESUME_QUEUE_MAX_BYTES).toBe(1024 * 1024);
+        expect(MAX_SESSIONS).toBe(10_000);
     });
 
     it('assigns each joiner a distinct peerId and resume token, and lists the members already there', () => {
@@ -162,6 +164,24 @@ describe('sessionManager', () => {
             expect(memberIds(code)).not.toContain(ja.peerId);
             expect(b.sent).toEqual([{ type: 'PEER_LEFT', peerId: ja.peerId }]);
             expect(a.sent).toEqual([]);
+        });
+
+        it('ends the grace early when the held messages pass RESUME_QUEUE_MAX_BYTES', () => {
+            const code = createSession();
+            const a = fakeSocket();
+            const b = fakeSocket();
+            const ja = join(a, code);
+            const jb = join(b, code);
+            detachPeer(a);
+
+            // A big OFFER, near the 64 KB maxPayload: the count limit alone would hold 256 of them.
+            const offer: ServerMessage = { type: 'OFFER', from: jb.peerId, sdp: { type: 'offer', sdp: 'x'.repeat(60_000) } };
+            const fits = Math.floor(RESUME_QUEUE_MAX_BYTES / JSON.stringify(offer).length);
+            for (let i = 0; i < fits; i++) sendToPeer(b, ja.peerId, offer);
+            expect(memberIds(code)).toContain(ja.peerId);
+            sendToPeer(b, ja.peerId, offer);
+            expect(memberIds(code)).not.toContain(ja.peerId);
+            expect(b.sent).toEqual([{ type: 'PEER_LEFT', peerId: ja.peerId }]);
         });
     });
 
@@ -265,7 +285,7 @@ describe('sessionManager', () => {
 
         it('recreates an unknown session and lets its other members back in for GRACE_MS', () => {
             vi.useFakeTimers();
-            const code = 'RSTR2';
+            const code = 'RSTR22';
             const a = fakeSocket();
             expect(restore(a, code, 0)).toEqual({ status: 'ok', connect: [], queued: [], lockTaken: false });
             expect(hasSession(code)).toBe(true);
@@ -284,7 +304,7 @@ describe('sessionManager', () => {
         });
 
         it('gives the lock back to a returning broadcaster', () => {
-            const code = 'RSTR3';
+            const code = 'RSTR33';
             const a = fakeSocket();
             restore(a, code, 0);
             const b = fakeSocket();
@@ -295,7 +315,7 @@ describe('sessionManager', () => {
         });
 
         it('connects a returning member with those who joined fresh in the meantime', () => {
-            const code = 'RSTR4';
+            const code = 'RSTR44';
             const a = fakeSocket();
             restore(a, code, 0);
             const fresh = fakeSocket();
@@ -311,12 +331,12 @@ describe('sessionManager', () => {
         it('announces a free lock when the window closes without a returning broadcaster', () => {
             vi.useFakeTimers();
             const a = fakeSocket();
-            restore(a, 'RSTR5', 0);
+            restore(a, 'RSTR55', 0);
             vi.advanceTimersByTime(GRACE_MS);
             expect(a.sent).toEqual([{ type: 'BROADCAST_STATE', holder: null }]);
 
             const b = fakeSocket();
-            restore(b, 'RSTR6', 0, true);
+            restore(b, 'RSTR66', 0, true);
             vi.advanceTimersByTime(GRACE_MS);
             expect(b.sent).toEqual([]);
         });

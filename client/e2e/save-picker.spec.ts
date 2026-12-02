@@ -25,7 +25,7 @@ test('a receiver saves through the picker after the sender has left', async ({ b
 
         await gotoHome(sender)
         await sender.getByRole('button', { name: 'Create session' }).click()
-        await sender.waitForURL(/\/session\/\w{5}\?role=initiator/)
+        await sender.waitForURL(/\/session\/\w{6}\?role=initiator/)
         const code = new URL(sender.url()).pathname.split('/').pop()!
 
         // Join through the home page, so that Back is a client-side navigation.
@@ -83,5 +83,5 @@ async function stay(page: Page, message: RegExp) {
     await expect(modal).toContainText(message)
     await modal.getByRole('button', { name: 'Stay' }).click()
     await expect(modal).toBeHidden()
-    await expect(page).toHaveURL(/\/session\/\w{5}/)
+    await expect(page).toHaveURL(/\/session\/\w{6}/)
 }

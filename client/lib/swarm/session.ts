@@ -28,7 +28,8 @@ import { createChunkStore } from '../chunkStore'
 import type { ChunkStore, ChunkStoreMeta, ExportHandle } from '../chunkStore/types'
 import type { ClientMessage, DataChannelControlMessage, ServerMessage } from '../types'
 import type { SwarmChannel } from './channel'
-import { decodeSwarmMessage, parseManifest, type SwarmMessage } from './protocol'
+import { MAX_FILE_SIZE, MAX_NAME_LENGTH } from '../transferConstants'
+import { decodeSwarmMessage, readManifest, type SwarmMessage } from './protocol'
 import { ReceiveRun, type ReceivePhase } from './receiveRun'
 import { newStats, RUN_DEFAULTS, type BroadcastStats, type GroupStats, type MemberProgress, type RunHost, type RunTuning } from './runHost'
 import { SendRun } from './sendRun'
@@ -237,6 +238,16 @@ export class BroadcastSession {
       this.emit()
       return
     }
+    // Receivers would drop a MANIFEST for it (readManifest): say so up front.
+    const unsendable = file.size > MAX_FILE_SIZE ? `Files over ${MAX_FILE_SIZE / 1024 ** 3} GB can't be broadcast`
+      : file.name.length > MAX_NAME_LENGTH ? `The file name is longer than ${MAX_NAME_LENGTH} characters`
+        : null
+    if (unsendable) {
+      this.pending = { file, phase: 'failed', error: unsendable }
+      this.denied = null
+      this.emit()
+      return
+    }
     const pending = { file, phase: 'claiming' as const, error: null }
     this.pending = pending
     this.denied = null
@@ -326,19 +337,31 @@ export class BroadcastSession {
       this.opts.sendSignal({ type: 'BROADCAST_RELEASE' })
       return
     }
+    const host = this.host(this.selfId ?? '')
+    let run: SendRun
+    try {
+      run = new SendRun(pending.file, receivers, host, () => this.opts.sendSignal({ type: 'BROADCAST_RELEASE' }))
+    } catch (err) {
+      this.pending = { ...pending, phase: 'failed', error: `Couldn't start the broadcast: ${(err as Error).message}` }
+      this.opts.sendSignal({ type: 'BROADCAST_RELEASE' })
+      return
+    }
     this.pending = null
     this.run?.destroy()
     this.early = []
-    const host = this.host(this.selfId ?? '')
-    const run = new SendRun(pending.file, receivers, host, () => this.opts.sendSignal({ type: 'BROADCAST_RELEASE' }))
     host.stats.transferId = run.transferId
+    this.stats = host.stats
     this.run = run
     run.start()
   }
 
   private onManifest(from: string, raw: unknown) {
-    const manifest = parseManifest(raw)
-    if (!manifest || from === this.selfId) return
+    if (from === this.selfId) return
+    const manifest = readManifest(raw)
+    if (typeof manifest === 'string') {
+      console.warn(`[BROADCAST] Dropping a MANIFEST from ${from}: ${manifest}`)
+      return
+    }
     if (this.run?.serving) {
       // One broadcast at a time. Finishing one whose sender left (the lock is
       // free), we tell the new broadcaster not to wait for us.
@@ -349,12 +372,21 @@ export class BroadcastSession {
     }
     if (this.lockHolder !== null && this.lockHolder !== from) return
 
+    // Build the run before touching the current one: if the manifest still
+    // trips something, it is dropped and nothing else changes.
+    const host = this.host(from)
+    let run: ReceiveRun
+    try {
+      run = new ReceiveRun(manifest, from, host)
+    } catch (err) {
+      console.warn(`[BROADCAST] Dropping a MANIFEST from ${from}:`, err)
+      return
+    }
+    host.stats.transferId = manifest.transferId
     const prev = this.run
     this.discarded = prev instanceof ReceiveRun && prev.phase === 'complete' && !prev.saved ? prev.manifest.name : null
     prev?.destroy()
-    const host = this.host(from)
-    host.stats.transferId = manifest.transferId
-    const run = new ReceiveRun(manifest, from, host)
+    this.stats = host.stats
     this.run = run
     const early = this.early
     this.early = []
@@ -365,7 +397,6 @@ export class BroadcastSession {
 
   private host(senderId: string): RunHost {
     const stats = newStats('', senderId)
-    this.stats = stats
     const host: RunHost = {
       selfId: this.selfId ?? '',
       channel: (peerId) => this.channels.get(peerId)?.channel,

@@ -19,7 +19,7 @@
 import { Bitfield } from '../chunkStore/bitfield'
 import { expectedChunkLength } from '../chunkStore/types'
 import { newTransferId } from '../frame'
-import { CHUNK_SIZE } from '../transferConstants'
+import { CHUNK_SIZE, MAX_MIME_LENGTH } from '../transferConstants'
 import { RemotePeerState } from './peerState'
 import { PieceServer } from './pieceServer'
 import { encodeSwarmMessage, MAX_HASHES_PER_MESSAGE, type SwarmManifest, type SwarmMessage } from './protocol'
@@ -62,7 +62,7 @@ export class SendRun {
       transferId: newTransferId(),
       name: file.name,
       size: file.size,
-      mimeType: file.type || 'application/octet-stream',
+      mimeType: file.type && file.type.length <= MAX_MIME_LENGTH ? file.type : 'application/octet-stream',
       chunkSize,
       chunkCount: Math.ceil(file.size / chunkSize),
     }

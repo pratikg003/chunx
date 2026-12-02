@@ -12,7 +12,7 @@ interface Props {
   verify: Record<string, VerifyStatus>
   onVerifyChange: (peerId: string, status: VerifyStatus) => void
   /** Leave the session (offered when a code doesn't match). */
-  onDisconnect: () => void
+  onLeave: () => void
 }
 
 const STATE_LABEL: Record<PeerInfo['state'], string> = {
@@ -31,7 +31,7 @@ const STATE_DOT: Record<PeerInfo['state'], string> = {
  * Every other member of the session, with its connection state and the
  * verification code of our connection to it (see lib/verification.ts).
  */
-export function PeerList({ selfId, peers, broadcast, verify, onVerifyChange, onDisconnect }: Props) {
+export function PeerList({ selfId, peers, broadcast, verify, onVerifyChange, onLeave }: Props) {
   const members = liveMembers(broadcast)
   const anyUnverified = peers.some(
     (p) => p.state === 'connected' && Array.isArray(p.code) && (verify[p.peerId] ?? 'unverified') === 'unverified'
@@ -66,7 +66,7 @@ export function PeerList({ selfId, peers, broadcast, verify, onVerifyChange, onD
             removed={broadcast.removed.includes(peer.peerId)}
             status={verify[peer.peerId] ?? 'unverified'}
             onStatusChange={(s) => onVerifyChange(peer.peerId, s)}
-            onDisconnect={onDisconnect}
+            onLeave={onLeave}
           />
         ))}
       </ul>
@@ -86,15 +86,19 @@ interface CodeProps {
   peer: PeerInfo
   status: VerifyStatus
   onStatusChange: (status: VerifyStatus) => void
-  onDisconnect: () => void
 }
 
 interface RowProps extends CodeProps {
   member: MemberProgress | undefined
   removed: boolean
+  onLeave: () => void
 }
 
-function PeerRow({ peer, member, removed, status, onStatusChange, onDisconnect }: RowProps) {
+function PeerRow({ peer, member, removed, status, onStatusChange, onLeave }: RowProps) {
+  // Tapping "They don't match" drops the connection (useSession.dropPeer).
+  const mismatched = status === 'mismatched'
+  const label = mismatched ? 'Disconnected' : removed ? 'Removed' : STATE_LABEL[peer.state]
+
   const border =
     status === 'mismatched' ? 'border-red-900/50 bg-red-950/30'
       : status === 'matched' ? 'border-green-900/40 bg-neutral-800/40'
@@ -106,6 +110,7 @@ function PeerRow({ peer, member, removed, status, onStatusChange, onDisconnect }
       data-peer-id={peer.peerId}
       data-state={peer.state}
       data-removed={removed || undefined}
+      data-mismatched={mismatched || undefined}
       className={`p-4 border rounded-xl ${border}`}
     >
       <div className="flex items-center justify-between gap-3">
@@ -114,12 +119,13 @@ function PeerRow({ peer, member, removed, status, onStatusChange, onDisconnect }
         </p>
         <p className="flex items-center gap-2 text-xs text-neutral-400 shrink-0">
           <span className={`w-2 h-2 rounded-full ${STATE_DOT[peer.state]}`} />
-          {removed ? 'Removed' : STATE_LABEL[peer.state]}
+          {label}
         </p>
       </div>
 
-      {peer.state === 'connected' && <Code peer={peer} status={status} onStatusChange={onStatusChange} onDisconnect={onDisconnect} />}
-      {peer.state === 'failed' && (removed ? (
+      {mismatched ? <Mismatched peer={peer} onLeave={onLeave} />
+        : peer.state === 'connected' && <Code peer={peer} status={status} onStatusChange={onStatusChange} />}
+      {peer.state === 'failed' && !mismatched && (removed ? (
         <p data-testid="peer-removed" className="mt-2 text-sm text-red-300">
           Disconnected for sending file data that failed its integrity check. Its bad chunks were thrown away and fetched
           again from others.
@@ -130,7 +136,7 @@ function PeerRow({ peer, member, removed, status, onStatusChange, onDisconnect }
           and corporate NATs) can&apos;t connect directly. The rest of the session carries on without them.
         </p>
       ))}
-      {member && !removed && <MemberRow member={member} />}
+      {member && !removed && !mismatched && <MemberRow member={member} />}
     </li>
   )
 }
@@ -157,46 +163,41 @@ function MemberRow({ member }: { member: MemberProgress }) {
   )
 }
 
-function Code({ peer, status, onStatusChange, onDisconnect }: CodeProps) {
+/** We cut this connection because its code didn't match. */
+function Mismatched({ peer, onLeave }: { peer: PeerInfo; onLeave: () => void }) {
+  return (
+    <div data-testid="peer-mismatched" className="mt-2">
+      {Array.isArray(peer.code) && (
+        <p className="font-mono text-base sm:text-lg font-semibold text-white tracking-wide opacity-60 line-through">
+          {peer.code.join(' ')}
+        </p>
+      )}
+      <p className="mt-2 text-red-400 font-semibold">The codes didn&apos;t match: disconnected</p>
+      <p className="text-sm text-neutral-400 mb-3">
+        Someone may be intercepting this connection, so it was closed: nothing more goes to or comes from it. Sending is
+        disabled. Leave and start a new session.
+      </p>
+      <button
+        onClick={onLeave}
+        className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-medium transition-colors"
+      >
+        Leave session
+      </button>
+    </div>
+  )
+}
+
+function Code({ peer, status, onStatusChange }: CodeProps) {
   if (peer.code === null) return null
   if (peer.code === 'unavailable') {
     return <p className="mt-2 text-sm text-neutral-400">Verification code unavailable for this connection.</p>
   }
 
   const words = (
-    <p
-      data-testid="verification-code"
-      className={`font-mono text-base sm:text-lg font-semibold text-white tracking-wide ${status === 'mismatched' ? 'opacity-60 line-through' : ''}`}
-    >
+    <p data-testid="verification-code" className="font-mono text-base sm:text-lg font-semibold text-white tracking-wide">
       {peer.code.join(' ')}
     </p>
   )
-
-  if (status === 'mismatched') {
-    return (
-      <div className="mt-2">
-        {words}
-        <p className="mt-2 text-red-400 font-semibold">The codes don&apos;t match</p>
-        <p className="text-sm text-neutral-400 mb-3">
-          Someone may be intercepting this connection. Sending is disabled. Disconnect and start a new session.
-        </p>
-        <div className="flex flex-col sm:flex-row gap-2">
-          <button
-            onClick={onDisconnect}
-            className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-medium transition-colors"
-          >
-            Disconnect
-          </button>
-          <button
-            onClick={() => onStatusChange('unverified')}
-            className="px-4 py-2 text-sm text-neutral-400 hover:text-white transition-colors"
-          >
-            I tapped this by mistake
-          </button>
-        </div>
-      </div>
-    )
-  }
 
   if (status === 'matched') {
     return (

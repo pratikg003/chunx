@@ -35,6 +35,9 @@ export type ServerMessage =
     | { type: 'PEER_LEFT'; peerId: string }
     | { type: 'SESSION_NOT_FOUND' }
     | { type: 'SESSION_FULL'; max: number }
+    // CREATE_SESSION, JOIN_SESSION or RESUME_SESSION refused: too many from
+    // this address, or the server holds too many sessions. Nothing changed.
+    | { type: 'RATE_LIMITED'; retryAfterMs: number }
     | { type: 'OFFER'; from: string; sdp: RTCSessionDescriptionInit }
     | { type: 'ANSWER'; from: string; sdp: RTCSessionDescriptionInit }
     | { type: 'ICE_CANDIDATE'; from: string; candidate: RTCIceCandidateInit }

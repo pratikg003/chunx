@@ -22,7 +22,7 @@ export type ConnectionStatus =
   | 'unreachable'
   /** The server wouldn't take us back (`RESUME_FAILED`): we are out of the session. */
   | 'lost'
-  /** Closed by us, or the session doesn't exist or is full. */
+  /** Closed by us, or the session doesn't exist, is full, or the server refused the join (`RATE_LIMITED`). */
   | 'closed'
 
 /** The parts of `SignalingClient` used here. */
@@ -61,6 +61,7 @@ export class SessionConnection implements SignalingLike {
   private outbox: ClientMessage[] = []
   private _status: ConnectionStatus = 'connecting'
   private unreachableTimer: unknown = null
+  private retryTimer: unknown = null
   private readonly handlers = new Set<(msg: ServerMessage) => void>()
   private readonly statusListeners = new Set<(status: ConnectionStatus) => void>()
   private readonly offs: (() => void)[]
@@ -132,6 +133,19 @@ export class SessionConnection implements SignalingLike {
         this.emit(msg)
         this.finish('closed')
         return
+      case 'RATE_LIMITED':
+        // Resuming: we are still a member while the server holds our place,
+        // so ask again on this socket once allowed. Joining: give up.
+        if (this.peerId) {
+          this.timers.clearTimeout(this.retryTimer)
+          this.retryTimer = this.timers.setTimeout(() => {
+            if (!this.member && this.opts.client.status === 'open') this.hello()
+          }, msg.retryAfterMs)
+          return
+        }
+        this.emit(msg)
+        this.finish('closed')
+        return
     }
     this.emit(msg)
   }
@@ -170,6 +184,7 @@ export class SessionConnection implements SignalingLike {
     this.member = false
     this.outbox = []
     this.timers.clearTimeout(this.unreachableTimer)
+    this.timers.clearTimeout(this.retryTimer)
     this.setStatus(status)
     for (const off of this.offs) off()
     this.opts.client.close()

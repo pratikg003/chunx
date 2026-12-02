@@ -38,8 +38,10 @@ export default defineConfig({
     webServer: [
         {
             command: signalingCommand,
-            // E2E_HOOKS enables POST /__test/restart (e2e/signaling.spec.ts).
-            env: { PORT: String(SIGNALING_PORT), E2E_HOOKS: '1' },
+            // E2E_HOOKS enables POST /__test/restart (e2e/signaling.spec.ts). Every
+            // test browser connects from 127.0.0.1, so the per-address limits are
+            // raised (the server's unit tests cover them).
+            env: { PORT: String(SIGNALING_PORT), E2E_HOOKS: '1', CREATE_LIMIT: '1000', JOIN_LIMIT: '1000', FAILED_JOIN_LIMIT: '1000' },
             url: `http://localhost:${SIGNALING_PORT}/health`,
             reuseExistingServer: false,
         },

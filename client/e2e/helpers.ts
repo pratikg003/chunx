@@ -76,7 +76,7 @@ export async function openSession(
     const [creator, ...others] = pages
     await gotoHome(creator)
     await creator.getByRole('button', { name: 'Create session' }).click()
-    await creator.waitForURL(/\/session\/\w{5}\?role=initiator/)
+    await creator.waitForURL(/\/session\/\w{6}\?role=initiator/)
     const code = new URL(creator.url()).pathname.split('/').pop()!
     for (const page of others) await page.goto(`/session/${code}?role=answerer`)
     // Full mesh: everyone sees the others as connected.

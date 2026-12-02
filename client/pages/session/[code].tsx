@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/router'
-import { SearchX, Users } from 'lucide-react'
+import { Clock, SearchX, Users } from 'lucide-react'
 import { useSession, type SessionError } from '@/hooks/useSession'
 import { BroadcastPanel } from '@/components/BroadcastPanel'
 import { ConnectionBanner } from '@/components/ConnectionBanner'
@@ -180,8 +180,12 @@ export default function SessionPage() {
                                 peers={peers}
                                 broadcast={broadcast}
                                 verify={verify}
-                                onVerifyChange={(peerId, status) => setVerify(prev => ({ ...prev, [peerId]: status }))}
-                                onDisconnect={requestLeave}
+                                onVerifyChange={(peerId, status) => {
+                                    setVerify(prev => ({ ...prev, [peerId]: status }))
+                                    // Someone may be in the middle: cut that link for good.
+                                    if (status === 'mismatched') session.dropPeer(peerId)
+                                }}
+                                onLeave={requestLeave}
                             />
                         )}
 
@@ -216,24 +220,30 @@ export default function SessionPage() {
 
 /** Joining failed: there is no session to show. */
 function JoinError({ error, code }: { error: SessionError; code: string | undefined }) {
-    const full = error.kind === 'full'
-    const Icon = full ? Users : SearchX
+    const Icon = error.kind === 'full' ? Users : error.kind === 'rate-limited' ? Clock : SearchX
+    const shown = <span className="font-mono text-neutral-200">{code?.toUpperCase()}</span>
+    const title = error.kind === 'full' ? 'This session is full' : error.kind === 'rate-limited' ? 'Too many attempts' : 'Session not found'
     return (
         <div data-testid="join-error" data-kind={error.kind} className="py-6 text-center">
             <div className="mx-auto mb-6 w-14 h-14 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center">
                 <Icon className="w-7 h-7 text-amber-400" />
             </div>
-            <h1 className="text-2xl font-bold text-white mb-3">{full ? 'This session is full' : 'Session not found'}</h1>
+            <h1 className="text-2xl font-bold text-white mb-3">{title}</h1>
             <p className="text-neutral-400">
-                {full ? (
+                {error.kind === 'full' ? (
                     <>
-                        Session <span className="font-mono text-neutral-200">{code?.toUpperCase()}</span> already has {error.max}{' '}
-                        people in it, the most one session can hold. Ask someone to leave, or start a new session.
+                        Session {shown} already has {error.max} people in it, the most one session can hold. Ask someone to
+                        leave, or start a new session.
+                    </>
+                ) : error.kind === 'rate-limited' ? (
+                    <>
+                        The server is turning away joins from your network for now, after too many attempts or codes that
+                        didn&apos;t exist. Wait {Math.ceil(error.retryAfterMs / 1000)} seconds, then reload this page.
                     </>
                 ) : (
                     <>
-                        No session uses the code <span className="font-mono text-neutral-200">{code?.toUpperCase()}</span>. Check the
-                        code; a session also expires a minute after everyone has left it.
+                        No session uses the code {shown}. Check the code; a session also expires a minute after everyone
+                        has left it.
                     </>
                 )}
             </p>

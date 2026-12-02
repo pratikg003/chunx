@@ -7,11 +7,13 @@ import {
   isFromSender,
   MAX_HASHES_PER_MESSAGE,
   parseManifest,
+  readManifest,
   validateSwarmMessage,
   type SwarmContext,
   type SwarmManifest,
   type SwarmMessage,
 } from './protocol'
+import { CHUNK_SIZE, MAX_FILE_SIZE, MAX_MIME_LENGTH, MAX_NAME_LENGTH } from '../transferConstants'
 
 const ID = '00112233445566778899aabbccddeeff'
 const OTHER_ID = 'ffeeddccbbaa99887766554433221100'
@@ -88,18 +90,35 @@ describe('encodeSwarmMessage / decodeSwarmMessage', () => {
 })
 
 describe('parseManifest', () => {
-  const good = { type: 'MANIFEST', transferId: ID, name: 'a.bin', size: 150, mimeType: '', chunkSize: 64, chunkCount: 3 }
+  const size = 2 * CHUNK_SIZE + 150
+  const good = { type: 'MANIFEST', transferId: ID, name: 'a.bin', size, mimeType: '', chunkSize: CHUNK_SIZE, chunkCount: 3 }
 
   it('accepts a valid manifest and keeps only its fields', () => {
     expect(parseManifest({ ...good, extra: 1 })).toEqual({
       transferId: ID,
       name: 'a.bin',
-      size: 150,
+      size,
       mimeType: '',
-      chunkSize: 64,
+      chunkSize: CHUNK_SIZE,
       chunkCount: 3,
     })
     expect(parseManifest({ ...good, size: 0, chunkCount: 0 })).not.toBeNull()
+    const largest = { ...good, size: MAX_FILE_SIZE, chunkCount: MAX_FILE_SIZE / CHUNK_SIZE }
+    expect(parseManifest(largest)).not.toBeNull()
+    expect(parseManifest({ ...good, name: 'n'.repeat(MAX_NAME_LENGTH), mimeType: 'm'.repeat(MAX_MIME_LENGTH) })).not.toBeNull()
+  })
+
+  it.each([
+    ['a chunkSize of 1 with a huge size', { ...good, chunkSize: 1, size: 2 ** 50, chunkCount: 2 ** 50 }, /chunkSize 1 is not/],
+    ['a chunkSize larger than a DataChannel message', { ...good, chunkSize: 2 ** 20, chunkCount: 1 }, /chunkSize/],
+    ['a size over the limit', { ...good, size: MAX_FILE_SIZE + 1, chunkCount: MAX_FILE_SIZE / CHUNK_SIZE + 1 }, /over/],
+    ['an infinite size', { ...good, size: Infinity }, /over/],
+    ['a NaN size', { ...good, size: NaN }, /over/],
+    ['a long name', { ...good, name: 'n'.repeat(MAX_NAME_LENGTH + 1) }, /name longer/],
+    ['a long mimeType', { ...good, mimeType: 'm'.repeat(MAX_MIME_LENGTH + 1) }, /mimeType longer/],
+  ])('rejects %s, saying why', (_, value, reason) => {
+    expect(readManifest(value)).toMatch(reason)
+    expect(parseManifest(value)).toBeNull()
   })
 
   it.each([

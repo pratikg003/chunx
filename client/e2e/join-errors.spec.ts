@@ -33,10 +33,10 @@ test('a full session and an unknown code each show a clear message', async ({ br
         await expect(late.getByText('This session is full')).toBeVisible()
         await expect(late.getByText('already has 8 people in it')).toBeVisible()
 
-        await late.goto('/session/ZZZZZ?role=answerer')
+        await late.goto('/session/ZZZZZZ?role=answerer')
         await expect(late.getByTestId('join-error')).toHaveAttribute('data-kind', 'not-found')
         await expect(late.getByText('Session not found')).toBeVisible()
-        await expect(late.getByTestId('join-error').locator('.font-mono')).toHaveText('ZZZZZ')
+        await expect(late.getByTestId('join-error').locator('.font-mono')).toHaveText('ZZZZZZ')
     } finally {
         await ctx.close()
     }

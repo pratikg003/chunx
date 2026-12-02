@@ -6,6 +6,9 @@ import { SIGNALING_URL } from '@/lib/config'
 /** How long "Create session" waits for the server before giving up. */
 const CREATE_TIMEOUT_MS = 5000
 
+/** Characters in a session code (CODE_LENGTH in signaling-server/src/sessionManager.ts). */
+const CODE_LENGTH = 6
+
 export default function Home() {
   const router = useRouter()
   const [joinCode, setJoinCode] = useState('')
@@ -38,6 +41,10 @@ export default function Home() {
       if (status === 'closed') finish("Can't reach the server. Check your connection and try again.")
     })
     signaling.onMessage((msg) => {
+      if (msg.type === 'RATE_LIMITED') {
+        finish(`Too many new sessions from your network. Try again in ${Math.ceil(msg.retryAfterMs / 1000)} seconds.`)
+        return
+      }
       if (msg.type !== 'SESSION_CREATED') return
       finish(null)
       router.push(`/session/${msg.code}?role=initiator`)
@@ -51,8 +58,8 @@ export default function Home() {
   function handleJoin() {
     const code = joinCode.trim().toUpperCase()
 
-    if (code.length !== 5) {
-      setError('Enter a 5-character code')
+    if (code.length !== CODE_LENGTH) {
+      setError(`Enter a ${CODE_LENGTH}-character code`)
       return
     }
 
@@ -126,7 +133,7 @@ export default function Home() {
               }}
               onKeyDown={handleKeyDown}
               placeholder="ENTER CODE"
-              maxLength={5}
+              maxLength={CODE_LENGTH}
               disabled={isLoading}
               className="flex-1 py-4 px-5 text-lg uppercase tracking-widest text-center text-white bg-neutral-800/60 border border-neutral-700/50 rounded-2xl outline-none focus:border-teal-500/50 focus:ring-1 focus:ring-teal-500/50 focus:shadow-[0_0_15px_rgba(45,212,191,0.2)] transition-all placeholder:text-neutral-500"
             />

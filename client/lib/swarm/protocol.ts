@@ -24,6 +24,7 @@
 import { Bitfield } from '../chunkStore/bitfield'
 import { ChunkStoreError, expectedChunkLength, validateMeta, type ChunkStoreMeta } from '../chunkStore/types'
 import { decodeFrame, encodeFrame, FrameError, FrameType, isTransferId } from '../frame'
+import { CHUNK_SIZE, MAX_FILE_SIZE, MAX_MIME_LENGTH, MAX_NAME_LENGTH } from '../transferConstants'
 
 /** Bytes in one SHA-256 digest. */
 export const HASH_BYTES = 32
@@ -126,14 +127,30 @@ function requireEmpty(type: string, payload: Uint8Array) {
 }
 
 /**
- * Parses a MANIFEST control message. Returns null unless it has a valid
- * transferId, string name and mimeType, and a consistent chunk layout.
+ * Parses a MANIFEST control message. Returns null unless it is valid (see
+ * readManifest).
  */
 export function parseManifest(value: unknown): SwarmManifest | null {
-  if (typeof value !== 'object' || value === null) return null
+  const result = readManifest(value)
+  return typeof result === 'string' ? null : result
+}
+
+/**
+ * Parses a MANIFEST control message, or returns why it must be dropped. It
+ * needs a valid transferId, a string name and mimeType of bounded length,
+ * `chunkSize === CHUNK_SIZE`, `size <= MAX_FILE_SIZE` and a matching
+ * chunkCount. Nothing per chunk is allocated before these checks pass.
+ */
+export function readManifest(value: unknown): SwarmManifest | string {
+  if (typeof value !== 'object' || value === null) return 'not an object'
   const m = value as Record<string, unknown>
-  if (m.type !== 'MANIFEST' || !isTransferId(m.transferId)) return null
-  if (typeof m.name !== 'string' || typeof m.mimeType !== 'string') return null
+  if (m.type !== 'MANIFEST') return 'not a MANIFEST'
+  if (!isTransferId(m.transferId)) return 'bad transferId'
+  if (typeof m.name !== 'string' || typeof m.mimeType !== 'string') return 'name or mimeType is not a string'
+  if (m.name.length > MAX_NAME_LENGTH) return `name longer than ${MAX_NAME_LENGTH} characters`
+  if (m.mimeType.length > MAX_MIME_LENGTH) return `mimeType longer than ${MAX_MIME_LENGTH} characters`
+  if (m.chunkSize !== CHUNK_SIZE) return `chunkSize ${String(m.chunkSize)} is not ${CHUNK_SIZE}`
+  if (typeof m.size !== 'number' || !(m.size <= MAX_FILE_SIZE)) return `size ${String(m.size)} is over ${MAX_FILE_SIZE}`
   const manifest = {
     transferId: m.transferId,
     name: m.name,
@@ -145,7 +162,7 @@ export function parseManifest(value: unknown): SwarmManifest | null {
   try {
     validateMeta(manifest)
   } catch (err) {
-    if (err instanceof ChunkStoreError) return null
+    if (err instanceof ChunkStoreError) return err.message
     throw err
   }
   return manifest

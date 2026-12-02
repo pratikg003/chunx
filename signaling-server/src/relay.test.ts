@@ -1,14 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
-import { handleClose, handleMessage } from './relay';
-import { GRACE_MS } from './config';
+import { handleClose, handleMessage, resetLimits } from './relay';
+import { CREATE_LIMIT, FAILED_JOIN_LIMIT, GRACE_MS, JOIN_LIMIT, MESSAGE_BURST, MESSAGE_RATE } from './config';
 import type { ServerMessage } from './protocol';
 
 interface FakeSocket {
     readyState: number;
     OPEN: number;
     sent: ServerMessage[];
+    closedWith: number | null;
     send(data: string): void;
+    close(code: number): void;
     terminate(): void;
 }
 
@@ -19,8 +21,13 @@ function fakeSocket(): Sock {
         readyState: 1,
         OPEN: 1,
         sent: [],
+        closedWith: null,
         send(data: string) {
             this.sent.push(JSON.parse(data));
+        },
+        close(code: number) {
+            this.closedWith = code;
+            this.readyState = 2; // CLOSING
         },
         terminate() {},
     };
@@ -58,6 +65,10 @@ const since = (ws: Sock, fn: () => void) => {
 };
 
 describe('relay', () => {
+    afterEach(() => {
+        resetLimits();
+    });
+
     it('answers CREATE_SESSION with SESSION_CREATED without joining the creator', () => {
         const ws = fakeSocket();
         handleMessage(ws, msg({ type: 'CREATE_SESSION' }));
@@ -287,7 +298,7 @@ describe('relay', () => {
         });
 
         it('restores a session the server forgot, and the returning broadcaster takes the lock', () => {
-            const code = 'QRSTU';
+            const code = 'QRSTUV';
             const a = fakeSocket();
             handleMessage(a, msg({ type: 'RESUME_SESSION', code, peerId: 'aaaaaaaa', resumeToken: 'a'.repeat(22), holding: false }));
             expect(a.sent).toEqual([{ type: 'RESUMED', connect: [] }]);
@@ -299,6 +310,101 @@ describe('relay', () => {
                 { type: 'BROADCAST_STATE', holder: 'bbbbbbbb' },
             ]);
             expect(a.sent.at(-1)).toEqual({ type: 'BROADCAST_STATE', holder: 'bbbbbbbb' });
+        });
+    });
+
+    describe('limits', () => {
+        afterEach(() => {
+            vi.useRealTimers();
+        });
+
+        const create = (ws: Sock, ip: string) => since(ws, () => handleMessage(ws, msg({ type: 'CREATE_SESSION' }), ip));
+        const joinFrom = (ip: string, code: string) => {
+            const ws = fakeSocket();
+            handleMessage(ws, msg({ type: 'JOIN_SESSION', code }), ip);
+            return ws.sent[0];
+        };
+        const codeFrom = (ip: string) => {
+            const [created] = create(fakeSocket(), ip);
+            if (created.type !== 'SESSION_CREATED') throw new Error('expected SESSION_CREATED');
+            return created.code;
+        };
+
+        it('defaults to 10 creates, 30 joins and 10 failed joins per address per minute', () => {
+            expect([CREATE_LIMIT, JOIN_LIMIT, FAILED_JOIN_LIMIT]).toEqual([10, 30, 10]);
+            expect([MESSAGE_RATE, MESSAGE_BURST]).toEqual([50, 200]);
+        });
+
+        it('refuses CREATE_SESSION past the per-address limit, and not for other addresses', () => {
+            vi.useFakeTimers();
+            const ws = fakeSocket();
+            for (let i = 0; i < CREATE_LIMIT; i++) expect(create(ws, '1.1.1.1')[0].type).toBe('SESSION_CREATED');
+            expect(create(ws, '1.1.1.1')).toEqual([{ type: 'RATE_LIMITED', retryAfterMs: 60_000 / CREATE_LIMIT }]);
+            expect(create(ws, '2.2.2.2')[0].type).toBe('SESSION_CREATED');
+            vi.advanceTimersByTime(60_000 / CREATE_LIMIT);
+            expect(create(ws, '1.1.1.1')[0].type).toBe('SESSION_CREATED');
+        });
+
+        it('denies joins past the per-address limit', () => {
+            const codes = Array.from({ length: 4 }, () => codeFrom('creator')); // room for 32
+            for (let i = 0; i < JOIN_LIMIT; i++) expect(joinFrom('3.3.3.3', codes[i % 4]).type).toBe('JOINED');
+            expect(joinFrom('3.3.3.3', codes[3])).toEqual({ type: 'RATE_LIMITED', retryAfterMs: 2000 });
+            expect(joinFrom('4.4.4.4', codes[3]).type).toBe('JOINED');
+        });
+
+        it('after too many failed joins, refuses every join and resume from that address, even with a real code', () => {
+            vi.useFakeTimers();
+            const code = codeFrom('creator');
+            const a = join(code);
+            for (let i = 0; i < FAILED_JOIN_LIMIT; i++) expect(joinFrom('5.5.5.5', 'ZZZZZZ')).toEqual({ type: 'SESSION_NOT_FOUND' });
+            const limited = { type: 'RATE_LIMITED', retryAfterMs: 60_000 / FAILED_JOIN_LIMIT };
+            expect(joinFrom('5.5.5.5', code)).toEqual(limited);
+            const resumer = fakeSocket();
+            handleMessage(resumer, msg({ type: 'RESUME_SESSION', code, peerId: a.id, resumeToken: a.token, holding: false }), '5.5.5.5');
+            expect(resumer.sent).toEqual([limited]);
+            expect(joinFrom('6.6.6.6', code).type).toBe('JOINED');
+
+            vi.advanceTimersByTime(60_000 / FAILED_JOIN_LIMIT);
+            expect(joinFrom('5.5.5.5', code).type).toBe('JOINED');
+        });
+
+        it('counts a wrong resume token as a failed join', () => {
+            const { code, peers: [a] } = group(1);
+            for (let i = 0; i < FAILED_JOIN_LIMIT; i++) {
+                const ws = fakeSocket();
+                handleMessage(ws, msg({ type: 'RESUME_SESSION', code, peerId: a.id, resumeToken: 'x'.repeat(22), holding: false }), '7.7.7.7');
+                expect(ws.sent).toEqual([{ type: 'RESUME_FAILED' }]);
+            }
+            expect(joinFrom('7.7.7.7', code).type).toBe('RATE_LIMITED');
+        });
+
+        it('charges a restore as a join, but not a plain resume', () => {
+            const { code, peers: [a] } = group(1);
+            handleClose(a.ws, 1006);
+            const restore = (i: number) => {
+                const ws = fakeSocket();
+                const restoredCode = `RS${String(i).padStart(4, '0').replace(/\d/g, (d) => 'ABCDEFGHJK'[Number(d)])}`;
+                handleMessage(ws, msg({ type: 'RESUME_SESSION', code: restoredCode, peerId: 'aaaaaaaa', resumeToken: 'a'.repeat(22), holding: false }), '8.8.8.8');
+                return ws.sent[0];
+            };
+            for (let i = 0; i < JOIN_LIMIT; i++) expect(restore(i)).toEqual({ type: 'RESUMED', connect: [] });
+            expect(restore(JOIN_LIMIT).type).toBe('RATE_LIMITED');
+
+            const a2 = fakeSocket();
+            handleMessage(a2, msg({ type: 'RESUME_SESSION', code, peerId: a.id, resumeToken: a.token, holding: false }), '8.8.8.8');
+            expect(a2.sent[0]).toEqual({ type: 'RESUMED', connect: [] });
+        });
+
+        it('closes a socket that sends more than its message budget (1008), and ignores it after', () => {
+            vi.useFakeTimers(); // no refill during the test
+            const { peers: [a, b] } = group(2); // a has sent one message: JOIN_SESSION
+            for (let i = 0; i < MESSAGE_BURST - 2; i++) handleMessage(a.ws, msg({ type: 'PONG' }));
+            expect(a.ws.closedWith).toBeNull();
+            handleMessage(a.ws, msg({ type: 'OFFER', to: b.id, sdp: {} }));
+            expect(b.ws.sent.at(-1)?.type).toBe('OFFER');
+            handleMessage(a.ws, msg({ type: 'OFFER', to: b.id, sdp: {} }));
+            expect(a.ws.closedWith).toBe(1008);
+            expect(b.ws.sent.filter((m) => m.type === 'OFFER')).toHaveLength(1);
         });
     });
 

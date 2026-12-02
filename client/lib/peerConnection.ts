@@ -1,3 +1,4 @@
+import { MAX_CONTROL_MESSAGE } from './transferConstants'
 import { DataChannelControlMessage } from './types'
 
 const ICE_SERVERS: RTCIceServer[] = [
@@ -68,6 +69,11 @@ export class PeerConnection {
     dc.onmessage = (event) => {
       if (!this.onDataChannelMessage) return
       if (typeof event.data === 'string') {
+        // Every real control message is tiny; don't parse a huge one.
+        if (event.data.length > MAX_CONTROL_MESSAGE) {
+          console.warn(`[PEER] Ignoring a ${event.data.length}-character control message`)
+          return
+        }
         let msg: DataChannelControlMessage
         try {
           msg = JSON.parse(event.data) as DataChannelControlMessage

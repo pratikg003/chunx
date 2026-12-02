@@ -134,4 +134,30 @@ describe('SessionConnection', () => {
     expect(client.closed).toBe(true)
     expect(received).toEqual([{ type: 'SESSION_NOT_FOUND' }])
   })
+
+  it('stops when the first join is rate-limited', () => {
+    client.open()
+    client.deliver({ type: 'RATE_LIMITED', retryAfterMs: 6000 })
+    expect(conn.status).toBe('closed')
+    expect(client.closed).toBe(true)
+    expect(received).toEqual([{ type: 'RATE_LIMITED', retryAfterMs: 6000 }])
+  })
+
+  it('asks again after the wait when a resume is rate-limited, still a member meanwhile', () => {
+    client.open()
+    client.deliver(JOINED)
+    client.drop()
+    client.open()
+    client.deliver({ type: 'RATE_LIMITED', retryAfterMs: 6000 })
+    expect(conn.status).toBe('reconnecting')
+    const resumes = () => client.sent.filter((m) => m.type === 'RESUME_SESSION').length
+    expect(resumes()).toBe(1)
+    vi.advanceTimersByTime(5_999)
+    expect(resumes()).toBe(1)
+    vi.advanceTimersByTime(1)
+    expect(resumes()).toBe(2)
+    client.deliver({ type: 'RESUMED', connect: [] })
+    expect(conn.status).toBe('connected')
+    expect(received.map((m) => m.type)).toEqual(['JOINED', 'RESUMED'])
+  })
 })

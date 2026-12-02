@@ -20,7 +20,7 @@ function savePicker(): SaveFilePicker | null {
 
 const noSubscribe = () => () => {}
 
-export type SessionError = { kind: 'not-found' } | { kind: 'full'; max: number }
+export type SessionError = { kind: 'not-found' } | { kind: 'full'; max: number } | { kind: 'rate-limited'; retryAfterMs: number }
 
 const EMPTY_VIEW: BroadcastView = { selfId: null, lockHolder: null, denied: null, removed: [], discarded: null, transfer: null }
 
@@ -42,6 +42,7 @@ export function useSession(code: string | undefined) {
   const teardownRef = useRef<(() => void) | null>(null)
   const restartRef = useRef(() => {})
   const broadcastRef = useRef<BroadcastSession | null>(null)
+  const managerRef = useRef<ReturnType<typeof createPeerManager> | null>(null)
 
   useEffect(() => {
     if (!code) return
@@ -56,6 +57,7 @@ export function useSession(code: string | undefined) {
       autoDownload: savePicker() === null,
     })
     broadcastRef.current = broadcast
+    managerRef.current = manager
     const offStatus = signaling.onStatus((status) => {
       setConnection(status)
       // Out of the session (away past the server's grace period). With
@@ -89,6 +91,7 @@ export function useSession(code: string | undefined) {
     const unsub = signaling.onMessage((msg) => {
       if (msg.type === 'SESSION_NOT_FOUND') setError({ kind: 'not-found' })
       else if (msg.type === 'SESSION_FULL') setError({ kind: 'full', max: msg.max })
+      else if (msg.type === 'RATE_LIMITED') setError({ kind: 'rate-limited', retryAfterMs: msg.retryAfterMs })
       else broadcast.handleSignal(msg)
     })
 
@@ -155,6 +158,12 @@ export function useSession(code: string | undefined) {
     cancel: () => broadcastRef.current?.cancel(),
     decline: () => broadcastRef.current?.decline(),
     pickSaveLocation,
+    /**
+     * Cut our connection to a peer whose verification code didn't match. It
+     * leaves our broadcasts and swarm at once (PeerManager reports it gone,
+     * BroadcastSession removes it) and stays listed as disconnected.
+     */
+    dropPeer: (peerId: string) => managerRef.current?.drop(peerId, 'verification codes did not match'),
     /** The signaling connection, for the connection banner. */
     connection,
     /** Join again as a new member, after the server let us go (`connection === 'lost'`). */

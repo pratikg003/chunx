@@ -1,6 +1,6 @@
-import { randomBytes, timingSafeEqual } from "crypto";
+import { randomBytes, randomInt, timingSafeEqual } from "crypto";
 import { WebSocket } from "ws";
-import { GRACE_MS, MAX_PEERS, RESUME_QUEUE_MAX, SESSION_TTL_MS } from "./config";
+import { GRACE_MS, MAX_PEERS, MAX_SESSIONS, RESUME_QUEUE_MAX, RESUME_QUEUE_MAX_BYTES, SESSION_TTL_MS } from "./config";
 import type { ServerMessage } from "./protocol";
 import { send } from "./send";
 
@@ -22,6 +22,7 @@ interface Member {
     token: string;
     ws: WebSocket | null; // null during the grace period
     queue: ServerMessage[]; // held while ws is null
+    queueBytes: number; // JSON length of `queue`
     graceTimer: ReturnType<typeof setTimeout> | null;
     /** Joined with JOIN_SESSION while the session was being restored. */
     fresh: boolean;
@@ -64,16 +65,24 @@ export type ResumeResult =
         /** The resumer took the (free) lock of a restored session. */
         lockTaken: boolean;
     }
-    | { status: 'failed' | 'already_joined' };
+    // `limited`: a restore refused by `admitRestore` or MAX_SESSIONS.
+    | { status: 'failed' | 'already_joined' | 'limited' };
 
 export type ClaimResult =
     | { status: 'granted'; changed: boolean }
     | { status: 'denied'; holder: string };
 
 const CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const CODE_RE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{5}$/;
+/** Characters in a session code: 32^6, about 1.07 billion codes. */
+export const CODE_LENGTH = 6;
+const CODE_RE = new RegExp(`^[${CHARS}]{${CODE_LENGTH}}$`);
 const PEER_ID_RE = /^[A-Za-z0-9_-]{8}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{22}$/;
+
+/** False once MAX_SESSIONS sessions exist: createSession must not be called. */
+export function canCreateSession(): boolean {
+    return sessions.size < MAX_SESSIONS;
+}
 
 /** Creates an empty session. It is deleted if nobody joins within SESSION_TTL_MS. */
 export function createSession(): string {
@@ -98,8 +107,12 @@ export function joinSession(ws: WebSocket, code: string): JoinResult {
     return { status: 'ok', peerId, resumeToken: member.token, peers, broadcastHolder: session.broadcastHolder };
 }
 
-/** Rebinds ws to a member in (or not yet noticed to be in) its grace period, or restores one. */
-export function resumeSession(ws: WebSocket, req: ResumeRequest): ResumeResult {
+/**
+ * Rebinds ws to a member in (or not yet noticed to be in) its grace period,
+ * or restores one. `admitRestore` is asked (and charged) only for a restore,
+ * which adds a member and may create a session; false refuses it (`limited`).
+ */
+export function resumeSession(ws: WebSocket, req: ResumeRequest, admitRestore: () => boolean = () => true): ResumeResult {
     if (memberships.has(ws)) return { status: 'already_joined' };
     const { code, peerId, resumeToken } = req;
     if (typeof code !== 'string' || !CODE_RE.test(code)) return { status: 'failed' };
@@ -123,17 +136,21 @@ export function resumeSession(ws: WebSocket, req: ResumeRequest): ResumeResult {
         memberships.set(ws, { code, peerId });
         const queued = member.queue;
         member.queue = [];
+        member.queueBytes = 0;
         return { status: 'ok', connect: [], queued, lockTaken: false };
     }
 
     // Restoring after a restart: a session we don't know, or one recreated
     // by another member moments ago.
     if (!session) {
+        if (!canCreateSession() || !admitRestore()) return { status: 'limited' };
         session = newSession(code);
         session.restoreTimer = setTimeout(() => endRestore(session!), GRACE_MS);
         session.restoreTimer.unref?.();
     } else if (session.restoreTimer === null || session.members.size >= MAX_PEERS) {
         return { status: 'failed' };
+    } else if (!admitRestore()) {
+        return { status: 'limited' };
     }
     const fresh = [...session.members.values()].filter((m) => m.fresh);
     addMember(session, ws, peerId, resumeToken);
@@ -244,7 +261,7 @@ function newSession(code: string): Session {
 }
 
 function addMember(session: Session, ws: WebSocket, peerId: string, token: string): Member {
-    const member: Member = { peerId, token, ws, queue: [], graceTimer: null, fresh: false };
+    const member: Member = { peerId, token, ws, queue: [], queueBytes: 0, graceTimer: null, fresh: false };
     session.members.set(peerId, member);
     memberships.set(ws, { code: session.code, peerId });
     disarmEmptyTimer(session);
@@ -262,11 +279,13 @@ function deliver(session: Session, member: Member, message: ServerMessage) {
         send(member.ws, message);
         return;
     }
-    if (member.queue.length >= RESUME_QUEUE_MAX) {
+    const bytes = JSON.stringify(message).length;
+    if (member.queue.length >= RESUME_QUEUE_MAX || member.queueBytes + bytes > RESUME_QUEUE_MAX_BYTES) {
         expire(session, member);
         return;
     }
     member.queue.push(message);
+    member.queueBytes += bytes;
 }
 
 /** A member's grace period ended: it has left. */
@@ -330,12 +349,11 @@ function generatePeerId(session: Session): string {
     return id;
 }
 
+// CODE_LENGTH chars from a CSPRNG, so codes can't be predicted from earlier ones.
 function generateCode(): string {
     let code: string;
     do {
-        code = Array.from({ length: 5 }, () =>
-            CHARS[Math.floor(Math.random() * CHARS.length)]
-        ).join('');
+        code = Array.from({ length: CODE_LENGTH }, () => CHARS[randomInt(CHARS.length)]).join('');
     } while (sessions.has(code)); // to guarantee uniqueness of the code
     return code;
 }

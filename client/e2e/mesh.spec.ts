@@ -28,7 +28,7 @@ test('four peers form a full mesh with matching verification codes', async ({ br
         const creator = await creatorCtx.newPage()
         await gotoHome(creator)
         await creator.getByRole('button', { name: 'Create session' }).click()
-        await creator.waitForURL(/\/session\/\w{5}\?role=initiator/)
+        await creator.waitForURL(/\/session\/\w{6}\?role=initiator/)
         const code = new URL(creator.url()).pathname.split('/').pop()!
 
         const pages = [creator]

@@ -1,5 +1,6 @@
 import { WebSocket } from "ws";
 import {
+    canCreateSession,
     claimBroadcast,
     createSession,
     detachPeer,
@@ -13,9 +14,48 @@ import {
 } from "./sessionManager";
 import type { ClientMessage } from "./protocol";
 import { send } from "./send";
-import { MAX_PEERS } from "./config";
+import { CREATE_LIMIT, FAILED_JOIN_LIMIT, JOIN_LIMIT, MAX_PEERS, MESSAGE_BURST, MESSAGE_RATE, SESSION_TTL_MS } from "./config";
+import { Bucket, RateLimiter } from "./rateLimit";
 
-export function handleMessage(ws: WebSocket, raw: string) {
+/** Per-IP limits on creating and joining sessions (see config.ts). */
+const limits = {
+    create: new RateLimiter(CREATE_LIMIT),
+    join: new RateLimiter(JOIN_LIMIT),
+    failed: new RateLimiter(FAILED_JOIN_LIMIT),
+};
+
+/** Each socket's message budget. */
+const messageBuckets = new WeakMap<WebSocket, Bucket>();
+
+/** Forgets every rate limit, for tests. */
+export function resetLimits() {
+    for (const limiter of Object.values(limits)) limiter.reset();
+}
+
+/** Close code for a socket that sent too many messages (policy violation). */
+export const TOO_MANY_MESSAGES = 1008;
+
+function rateLimited(ws: WebSocket, retryAfterMs: number) {
+    send(ws, { type: 'RATE_LIMITED', retryAfterMs: Math.max(1000, Math.ceil(retryAfterMs / 1000) * 1000) });
+}
+
+/**
+ * One message from `ws`. `ip` is the client's address (index.ts works it
+ * out); the create and join limits are kept per address.
+ */
+export function handleMessage(ws: WebSocket, raw: string, ip = 'local') {
+    if (ws.readyState !== ws.OPEN) return;
+    let bucket = messageBuckets.get(ws);
+    if (!bucket) {
+        bucket = new Bucket(MESSAGE_BURST, 1000 / MESSAGE_RATE, Date.now());
+        messageBuckets.set(ws, bucket);
+    }
+    if (!bucket.take(Date.now())) {
+        // A flood: like a dropped connection, the member keeps its place for a grace period.
+        ws.close(TOO_MANY_MESSAGES, 'Too many messages');
+        return;
+    }
+
     let message: ClientMessage;
     try {
         message = JSON.parse(raw) as ClientMessage;
@@ -26,14 +66,27 @@ export function handleMessage(ws: WebSocket, raw: string) {
 
     switch (message.type) {
         case 'CREATE_SESSION': {
-            // The creator does not join; it sends JOIN_SESSION like everyone else.
-            send(ws, { type: 'SESSION_CREATED', code: createSession() });
+            if (!limits.create.take(ip)) {
+                rateLimited(ws, limits.create.retryAfter(ip));
+            } else if (!canCreateSession()) {
+                rateLimited(ws, SESSION_TTL_MS); // empty sessions expire within this
+            } else {
+                // The creator does not join; it sends JOIN_SESSION like everyone else.
+                send(ws, { type: 'SESSION_CREATED', code: createSession() });
+            }
             break;
         }
 
         case 'JOIN_SESSION': {
+            if (getMembership(ws)) break; // already a member: ignored, and not charged
+            // Out of failed joins: refused even for a real code, so a guesser learns nothing.
+            if (!limits.failed.has(ip) || !limits.join.take(ip)) {
+                rateLimited(ws, Math.max(limits.failed.retryAfter(ip), limits.join.retryAfter(ip)));
+                break;
+            }
             const result = joinSession(ws, message.code);
             if (result.status === 'not_found') {
+                limits.failed.take(ip);
                 send(ws, { type: 'SESSION_NOT_FOUND' });
             } else if (result.status === 'full') {
                 send(ws, { type: 'SESSION_FULL', max: MAX_PEERS });
@@ -52,8 +105,17 @@ export function handleMessage(ws: WebSocket, raw: string) {
         }
 
         case 'RESUME_SESSION': {
-            const result = resumeSession(ws, message);
-            if (result.status === 'failed') {
+            if (getMembership(ws)) break;
+            if (!limits.failed.has(ip)) {
+                rateLimited(ws, limits.failed.retryAfter(ip));
+                break;
+            }
+            // A plain resume is free; a restore counts as a join.
+            const result = resumeSession(ws, message, () => limits.join.take(ip));
+            if (result.status === 'limited') {
+                rateLimited(ws, limits.join.has(ip) ? SESSION_TTL_MS : limits.join.retryAfter(ip));
+            } else if (result.status === 'failed') {
+                limits.failed.take(ip);
                 send(ws, { type: 'RESUME_FAILED' });
             } else if (result.status === 'ok') {
                 send(ws, { type: 'RESUMED', connect: result.connect });

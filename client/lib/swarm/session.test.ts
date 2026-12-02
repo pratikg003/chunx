@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MemoryChunkStore } from '../chunkStore/memory'
 import type { ChunkStoreMeta, ExportHandle } from '../chunkStore/types'
 import { FrameType, HEADER_SIZE } from '../frame'
-import { CHUNK_SIZE } from '../transferConstants'
+import { CHUNK_SIZE, MAX_FILE_SIZE } from '../transferConstants'
 import type { ClientMessage, DataChannelControlMessage, ServerMessage } from '../types'
 import type { SwarmChannel } from './channel'
 import { createRng } from './random'
@@ -590,5 +590,43 @@ describe('BroadcastSession', () => {
     sessions[0].startBroadcast(seededFile(10).file)
     await vi.waitFor(() => expect(sendView(sessions[0]).phase).toBe('failed'))
     await vi.waitFor(() => expect(lock.holder).toBeNull())
+  })
+
+  it('drops an oversized or odd-chunk-size MANIFEST without allocating per-chunk state', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const { sessions, stores } = network(2)
+      const [sender, receiver] = sessions
+      const transferId = '00112233445566778899aabbccddeeff'
+      const base = { type: 'MANIFEST', transferId, name: 'x', mimeType: '' } as const
+      // 2^50 one-byte chunks: a bitfield and scheduler arrays that size if accepted.
+      receiver.handleMessage('p0', { ...base, size: 2 ** 50, chunkSize: 1, chunkCount: 2 ** 50 })
+      receiver.handleMessage('p0', { ...base, size: MAX_FILE_SIZE + CHUNK_SIZE, chunkSize: CHUNK_SIZE, chunkCount: MAX_FILE_SIZE / CHUNK_SIZE + 1 })
+      expect(transfer(receiver)).toBeNull()
+      expect(stores.get('p1')).toEqual([])
+      expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([
+        expect.stringMatching(/Dropping a MANIFEST from p0: chunkSize 1/),
+        expect.stringMatching(/Dropping a MANIFEST from p0: size .* is over/),
+      ])
+
+      // A real broadcast still goes through afterwards.
+      const { file, bytes } = seededFile(3 * CHUNK_SIZE)
+      sender.startBroadcast(file)
+      const [h] = await saveAll([receiver])
+      await vi.waitFor(() => expect(sendView(sender).phase).toBe('sent'), WAIT)
+      expect(await sameBytes(h.written[0], bytes)).toBe(true)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('refuses to send a file over the size limit without claiming the lock', () => {
+    const sent: ClientMessage[] = []
+    const session = new BroadcastSession({ sendSignal: (m) => sent.push(m) })
+    live.push(session)
+    session.handleSignal({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: [], broadcastHolder: null })
+    session.startBroadcast({ name: 'huge.bin', size: MAX_FILE_SIZE + 1, type: '' } as File)
+    expect(sent).toEqual([])
+    expect(sendView(session)).toMatchObject({ phase: 'failed', error: expect.stringMatching(/over 64 GB/) })
   })
 })
