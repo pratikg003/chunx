@@ -8,7 +8,7 @@ function receive(over: Partial<ReceiveView>): BroadcastView {
   const t: ReceiveView = {
     role: 'receive', phase: 'receiving', fileName: 'a.bin', size: 1, progress: 0, senderId: 's', peers: 1,
     orphaned: false, serving: true, stalled: false, members: [], group: { rate: 0, minCopies: null },
-    saved: false, saving: false, saveError: null, memoryWarning: false, error: null, ...over,
+    saved: false, saving: false, saveError: null, memoryWarning: false, lowSpaceWarning: false, error: null, ...over,
   }
   return { ...base, transfer: t }
 }

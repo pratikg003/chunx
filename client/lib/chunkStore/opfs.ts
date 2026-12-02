@@ -1,6 +1,6 @@
 import { newTransferId } from '../frame'
 import { Bitfield } from './bitfield'
-import { exportBlob } from './export'
+import { downloadCleanupDelay, exportBlob } from './export'
 import { STORES_DIR, type WorkerCall, type WorkerResponse } from './opfsRpc'
 import {
   ChunkStoreError,
@@ -27,13 +27,11 @@ import {
 
 const LOCK_PREFIX = 'chunx-store:'
 const DATA_FILE = 'data'
-/** Default time a download export keeps the OPFS file before deleting it. */
-export const DOWNLOAD_CLEANUP_MS = 60_000
 
 export interface OpfsStoreOptions {
   /**
    * How long to keep the OPFS file after a download export starts, so the
-   * browser can finish reading it. Defaults to DOWNLOAD_CLEANUP_MS.
+   * browser can finish reading it. Defaults to downloadCleanupDelay(size).
    */
   downloadCleanupMs?: number
 }
@@ -106,6 +104,7 @@ type State = 'open' | 'sealed' | 'closed'
 export class OpfsChunkStore implements ChunkStore {
   readonly kind = 'opfs'
   readonly largeFileWarning = false
+  lowSpaceWarning = false
   private readonly bits: Bitfield
   private state: State = 'open'
   private sealedFile: File | null = null
@@ -235,14 +234,16 @@ export class OpfsChunkStore implements ChunkStore {
 
   /**
    * Close the store and delete its data. After a download export the file is
-   * kept until downloadCleanupMs after that download started.
+   * kept until downloadCleanupMs (by default scaled with the file size) after
+   * that download started: the browser may still be copying it.
    */
   async abort(): Promise<void> {
     if (this.state === 'closed') return this.destroyed ?? undefined
     this.state = 'closed'
     this.sealedFile = null
     if (this.downloadStartedAt !== null) {
-      const delay = (this.opts.downloadCleanupMs ?? DOWNLOAD_CLEANUP_MS) - (Date.now() - this.downloadStartedAt)
+      const keep = this.opts.downloadCleanupMs ?? downloadCleanupDelay(this.meta.size)
+      const delay = keep - (Date.now() - this.downloadStartedAt)
       if (delay > 0) {
         this.cleanupTimer = setTimeout(() => void this.destroy(), delay)
         return

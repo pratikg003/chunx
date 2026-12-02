@@ -14,6 +14,12 @@
 //
 // The run is finished when every receiver has sent DONE, LEAVE, or dropped
 // its channel; the session then releases the broadcast lock.
+//
+// If the file can't be read any more (moved, changed, deleted, or its drive
+// removed), the run fails: LEAVE with reason 'file-unreadable' to every
+// receiver, and the lock is released. A read error that may pass is retried
+// (the receiver asks again after a REJECT) until reads have kept failing for
+// readFailMs.
 // ============================================================================
 
 import { Bitfield } from '../chunkStore/bitfield'
@@ -30,13 +36,22 @@ import { Uploader } from './uploader'
 /** Chunks hashed (and announced in one HASHES message) at a time. */
 export const HASH_RUN = 64
 
-export type SendPhase = 'sending' | 'sent' | 'cancelled'
+export type SendPhase = 'sending' | 'sent' | 'cancelled' | 'failed'
 type ReceiverStatus = 'receiving' | 'done' | 'left'
+
+/** Errors that mean the file itself is gone or changed: retrying won't help. */
+const PERMANENT_READ_ERRORS = new Set(['NotFoundError', 'NotReadableError', 'SecurityError', 'NotAllowedError'])
+
+export function isPermanentReadError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && PERMANENT_READ_ERRORS.has((err as { name?: unknown }).name as string)
+}
 
 export class SendRun {
   readonly role = 'send' as const
   readonly manifest: SwarmManifest
   phase: SendPhase = 'sending'
+  /** Why the run failed. */
+  error: string | null = null
   private readonly states = new Map<string, RemotePeerState>()
   private readonly status = new Map<string, ReceiverStatus>()
   private readonly uploader: Uploader
@@ -50,12 +65,15 @@ export class SendRun {
   /** Chunks the receivers gain, from their HAVEs. */
   private readonly rate = new RateMeter()
   private minCopies: { at: number; covered: number; value: number | null } | null = null
+  /** Since when file reads have failed without one succeeding. */
+  private failingSince: number | null = null
 
+  /** `onEnded` runs once when the run ends by itself (sent or failed): release the lock. */
   constructor(
     private readonly file: File,
     receivers: string[],
     private readonly host: RunHost,
-    private readonly onFinished: () => void,
+    private readonly onEnded: () => void,
   ) {
     const chunkSize = CHUNK_SIZE
     this.manifest = {
@@ -272,7 +290,20 @@ export class SendRun {
     for (const s of this.status.values()) if (s === 'receiving') return
     this.phase = 'sent'
     this.server.stop()
-    this.onFinished()
+    this.onEnded()
+  }
+
+  /** The file can't be read: tell the receivers why, and end. */
+  private fail(message: string) {
+    if (!this.serving) return
+    console.error('[SWARM] Sending failed:', message)
+    this.phase = 'failed'
+    this.error = message
+    this.server.stop()
+    const leave = { type: 'LEAVE', transferId: this.transferId, reason: 'file-unreadable' } as const
+    for (const [peerId, s] of this.status) if (s !== 'left') this.host.channel(peerId)?.sendControl(leave)
+    this.onEnded()
+    this.host.changed()
   }
 
   private async readPiece(index: number): Promise<Uint8Array> {
@@ -282,15 +313,45 @@ export class SendRun {
   }
 
   private async readRange(start: number, end: number): Promise<Uint8Array> {
-    return new Uint8Array(await this.file.slice(start, end).arrayBuffer())
+    let bytes: Uint8Array
+    try {
+      bytes = new Uint8Array(await this.file.slice(start, end).arrayBuffer())
+    } catch (err) {
+      this.readFailed(err)
+      throw err
+    }
+    this.failingSince = null
+    return bytes
   }
 
-  /** Hashes run `run` and sends its HASHES to every receiver, once. */
+  /** A permanent read error fails the run; others do once they last readFailMs. */
+  private readFailed(err: unknown) {
+    if (!this.serving) return
+    const now = this.host.now()
+    this.failingSince ??= now
+    if (isPermanentReadError(err) || now - this.failingSince >= this.host.tuning.readFailMs) {
+      this.fail(
+        `${this.file.name} can no longer be read. It may have been moved, changed or deleted, ` +
+          `or its drive removed. (${(err as Error)?.name ?? 'Error'})`,
+      )
+    } else {
+      console.warn('[SWARM] Reading the file failed, will retry:', err)
+    }
+  }
+
+  /**
+   * Hashes run `run` and sends its HASHES to every receiver, once. A failed
+   * run isn't cached: the next request for it tries again.
+   */
   private ensureHashes(run: number): Promise<void> {
     let p = this.hashRuns.get(run)
     if (!p) {
-      p = this.hashRun(run)
-      this.hashRuns.set(run, p)
+      const hashing = this.hashRun(run)
+      p = hashing
+      this.hashRuns.set(run, hashing)
+      hashing.catch(() => {
+        if (this.hashRuns.get(run) === hashing) this.hashRuns.delete(run)
+      })
     }
     return p
   }

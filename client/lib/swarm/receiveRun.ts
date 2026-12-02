@@ -29,6 +29,7 @@
 // ============================================================================
 
 import { Bitfield } from '../chunkStore/bitfield'
+import { InsufficientSpaceError } from '../chunkStore/space'
 import { expectedChunkLength, type ChunkStore, type ExportHandle, type ExportTarget } from '../chunkStore/types'
 import { RemotePeerState } from './peerState'
 import { PieceServer } from './pieceServer'
@@ -166,13 +167,17 @@ export class ReceiveRun {
     return this.store?.largeFileWarning ?? false
   }
 
+  get lowSpaceWarning(): boolean {
+    return this.store?.lowSpaceWarning ?? false
+  }
+
   /** Creates the store, announces our BITFIELD and processes what queued meanwhile. */
   async init() {
     let store: ChunkStore
     try {
       store = await this.host.createStore(this.manifest)
     } catch (err) {
-      this.fail(`could not create storage: ${(err as Error).message}`)
+      this.fail(err instanceof InsufficientSpaceError ? err.message : `could not create storage: ${(err as Error).message}`)
       return
     }
     if (!this.serving) {
@@ -263,10 +268,19 @@ export class ReceiveRun {
     this.sendBitfield(peerId)
   }
 
-  /** LEAVE from `peerId`: from the broadcaster it means the broadcast was cancelled. */
-  peerLeft(peerId: string) {
-    if (peerId === this.senderId) this.end()
-    else this.peerGone(peerId)
+  /**
+   * LEAVE from `peerId`. From the broadcaster it means the broadcast is over:
+   * cancelled, or (reason 'file-unreadable') its file couldn't be read.
+   */
+  peerLeft(peerId: string, reason?: unknown) {
+    if (peerId !== this.senderId) {
+      this.peerGone(peerId)
+      return
+    }
+    if (reason === 'file-unreadable' && this.serving && this.phase !== 'complete') {
+      this.error = "The sender's copy of the file can no longer be read (it may have been moved, changed or deleted), so the broadcast stopped"
+    }
+    this.end()
   }
 
   /** `peerId`'s channel closed (or it sent LEAVE). */

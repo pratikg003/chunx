@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MemoryChunkStore } from '../chunkStore/memory'
+import { checkSpace, type StorageLike } from '../chunkStore/space'
 import type { ChunkStoreMeta, ExportHandle } from '../chunkStore/types'
 import { FrameType, HEADER_SIZE } from '../frame'
 import { CHUNK_SIZE, MAX_FILE_SIZE } from '../transferConstants'
 import type { ClientMessage, DataChannelControlMessage, ServerMessage } from '../types'
 import type { SwarmChannel } from './channel'
 import { createRng } from './random'
+import type { RunTuning } from './runHost'
+import { HASH_RUN } from './sendRun'
 import { BroadcastSession, type ReceiveView, type SendView } from './session'
 
 // An in-memory session: BroadcastSessions joined by fake channels (ordered,
@@ -136,7 +139,9 @@ afterEach(() => {
 interface NetworkOpts {
   /** Members that aren't in the session yet; join() adds them. */
   late?: string[]
-  tuning?: typeof FAST
+  tuning?: Partial<RunTuning>
+  /** What each member's storage estimate says (checked before its store is made). */
+  storage?: (id: string) => StorageLike | undefined
 }
 
 /**
@@ -156,6 +161,7 @@ function network(n: number, channelOpts: (from: string, to: string) => ChannelOp
     new BroadcastSession({
       sendSignal: (msg) => lock.handle(id, msg),
       createStore: async (meta: ChunkStoreMeta) => {
+        await checkSpace(meta.size, netOpts.storage?.(id))
         const store = new MemoryChunkStore(meta)
         stores.get(id)!.push(store)
         return store
@@ -211,6 +217,27 @@ function seededFile(size: number, name = 'payload.bin'): { file: File; bytes: Ui
   const rng = createRng(size)
   const bytes = Uint8Array.from({ length: size }, () => Math.floor(rng() * 256))
   return { file: new File([bytes], name, { type: 'application/x-test' }), bytes }
+}
+
+/**
+ * `file`, but reads fail when `fault(start, readNumber)` returns an error.
+ * SendRun only uses name, size, type and slice().arrayBuffer().
+ */
+function faultyFile(file: File, fault: (start: number, n: number) => Error | null) {
+  const reads = { total: 0, failed: 0 }
+  const faulty = {
+    name: file.name,
+    size: file.size,
+    type: file.type,
+    slice(start = 0, end = file.size) {
+      const n = ++reads.total
+      const err = fault(start, n)
+      if (!err) return file.slice(start, end)
+      reads.failed++
+      return { arrayBuffer: () => Promise.reject(err) } as Blob
+    },
+  } as File
+  return { file: faulty, reads }
 }
 
 const transfer = (s: BroadcastSession) => s.getView().transfer
@@ -628,5 +655,72 @@ describe('BroadcastSession', () => {
     session.startBroadcast({ name: 'huge.bin', size: MAX_FILE_SIZE + 1, type: '' } as File)
     expect(sent).toEqual([])
     expect(sendView(session)).toMatchObject({ phase: 'failed', error: expect.stringMatching(/over 64 GB/) })
+  })
+
+  it('fails the broadcast when the file becomes unreadable, and tells the receivers why', async () => {
+    const { lock, sessions, stores } = network(3)
+    const { file } = seededFile((2 * HASH_RUN + 5) * CHUNK_SIZE)
+    // The first hash run reads fine; then the file is gone.
+    const { file: faulty, reads } = faultyFile(file, (start) =>
+      start >= HASH_RUN * CHUNK_SIZE ? new DOMException('The file was changed', 'NotReadableError') : null,
+    )
+    sessions[0].startBroadcast(faulty)
+
+    await vi.waitFor(() => expect(sendView(sessions[0]).phase).toBe('failed'), WAIT)
+    expect(sendView(sessions[0]).error).toMatch(/payload\.bin can no longer be read.*NotReadableError/)
+    expect(reads.failed).toBe(1) // permanent: failed at once, not retried
+    await vi.waitFor(() => expect(lock.holder).toBeNull())
+    for (const r of sessions.slice(1)) {
+      await vi.waitFor(() => expect(receiveView(r).phase).toBe('ended'))
+      expect(receiveView(r).error).toMatch(/sender's copy of the file can no longer be read/)
+    }
+    for (const id of ['p1', 'p2']) for (const s of stores.get(id)!) expect(s.isComplete()).toBe(false)
+  })
+
+  it('retries a read that fails for a moment, and the broadcast still finishes', async () => {
+    const { lock, sessions } = network(3)
+    const { file, bytes } = seededFile((HASH_RUN + 9) * CHUNK_SIZE + 3)
+    const { file: flaky, reads } = faultyFile(file, (_start, n) => (n <= 3 ? new Error('busy') : null))
+    sessions[0].startBroadcast(flaky)
+    const handles = await saveAll(sessions.slice(1))
+
+    await vi.waitFor(() => expect(sendView(sessions[0]).phase).toBe('sent'), WAIT)
+    expect(reads.failed).toBe(3)
+    await vi.waitFor(() => expect(lock.holder).toBeNull())
+    for (const h of handles) expect(await sameBytes(h.written[0], bytes)).toBe(true)
+  })
+
+  it('gives up once reads keep failing for readFailMs', async () => {
+    const { lock, sessions } = network(2, undefined, { tuning: { ...FAST, readFailMs: 150 } })
+    const { file } = seededFile(4 * CHUNK_SIZE)
+    const { file: broken, reads } = faultyFile(file, () => new Error('busy'))
+    sessions[0].startBroadcast(broken)
+
+    await vi.waitFor(() => expect(sendView(sessions[0]).phase).toBe('failed'), WAIT)
+    expect(reads.failed).toBeGreaterThan(1) // the receiver asked again after each REJECT
+    expect(sendView(sessions[0]).error).toMatch(/can no longer be read/)
+    await vi.waitFor(() => expect(receiveView(sessions[1]).phase).toBe('ended'))
+    await vi.waitFor(() => expect(lock.holder).toBeNull())
+  })
+
+  it('a receiver without the storage space fails before requesting anything; the rest finish', async () => {
+    const size = 16 * CHUNK_SIZE
+    const { lock, sessions, stores } = network(3, undefined, {
+      storage: (id) => (id === 'p1' ? { estimate: async () => ({ quota: size + 10, usage: size }) } : undefined),
+    })
+    const { file, bytes } = seededFile(size)
+    sessions[0].startBroadcast(file)
+    const [h] = await saveAll([sessions[2]])
+
+    await vi.waitFor(() => expect(receiveView(sessions[1]).phase).toBe('failed'))
+    expect(receiveView(sessions[1]).error).toMatch(/^Not enough storage space: the file needs 1 MB/)
+    await vi.waitFor(() => expect(sendView(sessions[0]).phase).toBe('sent'), WAIT)
+    expect(sendView(sessions[0])).toMatchObject({ receivers: 2, done: 1, left: 1 })
+    expect(stores.get('p1')).toEqual([])
+    // Nothing went to p1, which never asked; p2 got the file.
+    expect(sessions[0].stats!.piecesSent.p1).toBeUndefined()
+    expect(sessions[2].stats!.piecesSent.p1).toBeUndefined()
+    expect(await sameBytes(h.written[0], bytes)).toBe(true)
+    await vi.waitFor(() => expect(lock.holder).toBeNull())
   })
 })

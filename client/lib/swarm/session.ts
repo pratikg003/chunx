@@ -82,6 +82,8 @@ export type ReceiveView = {
   saveError: string | null
   /** The memory fallback holds a large file. */
   memoryWarning: boolean
+  /** The file only just fits in the browser's storage quota. */
+  lowSpaceWarning: boolean
   error: string | null
 }
 
@@ -218,7 +220,7 @@ export class BroadcastSession {
     if (msg.type === 'MANIFEST') {
       this.onManifest(from, msg)
     } else if (msg.type === 'LEAVE' && this.run?.serving && this.run.transferId === msg.transferId) {
-      if (this.run instanceof ReceiveRun) this.run.peerLeft(from)
+      if (this.run instanceof ReceiveRun) this.run.peerLeft(from, msg.reason)
       else this.run.peerGone(from)
     }
   }
@@ -431,7 +433,7 @@ export class BroadcastSession {
     if (run instanceof SendRun) {
       return {
         role: 'send', phase: run.phase, fileName: run.manifest.name, size: run.manifest.size,
-        progress: run.progress, ...run.counts, members: run.members, group: run.group, error: null,
+        progress: run.progress, ...run.counts, members: run.members, group: run.group, error: run.error,
       }
     }
     return {
@@ -439,7 +441,7 @@ export class BroadcastSession {
       progress: run.progress, senderId: run.senderId, peers: run.peerCount, orphaned: run.orphaned, serving: run.serving,
       stalled: run.stalled, members: run.members, group: run.group,
       saved: run.saved, saving: run.saving, saveError: run.saveError,
-      memoryWarning: run.memoryWarning, error: run.error,
+      memoryWarning: run.memoryWarning, lowSpaceWarning: run.lowSpaceWarning, error: run.error,
     }
   }
 

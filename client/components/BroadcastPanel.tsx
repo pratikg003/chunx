@@ -192,6 +192,11 @@ function ReceiveCard({ t, view, canSave, onDecline, onSave }: ReceiveProps) {
           were thrown away and fetched again from others.
         </p>
       )}
+      {t.lowSpaceWarning && (t.phase === 'preparing' || t.phase === 'receiving') && (
+        <p className="mt-2 text-xs text-amber-400" data-testid="low-space">
+          Storage is nearly full: this file only just fits, so receiving it may still fail.
+        </p>
+      )}
       {t.memoryWarning && (
         <p className="mt-2 text-xs text-amber-400">This browser keeps the file in memory while it arrives; large files may slow it down.</p>
       )}

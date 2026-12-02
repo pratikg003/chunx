@@ -41,6 +41,8 @@ export interface ChunkStore {
   readonly meta: ChunkStoreMeta
   /** True when the memory fallback holds a large file; the UI should warn. */
   readonly largeFileWarning: boolean
+  /** The file only just fits in the storage quota (set by createChunkStore). */
+  lowSpaceWarning: boolean
 
   /**
    * Store chunk `index`. Throws ChunkStoreError if the index is out of range

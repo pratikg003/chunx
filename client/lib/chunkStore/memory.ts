@@ -22,6 +22,7 @@ export const MEMORY_MAX_BYTES = 2 * 1024 * 1024 * 1024
 export class MemoryChunkStore implements ChunkStore {
   readonly kind = 'memory'
   readonly largeFileWarning: boolean
+  lowSpaceWarning = false
   private readonly chunks: (Uint8Array | undefined)[]
   private readonly bits: Bitfield
   private closed = false

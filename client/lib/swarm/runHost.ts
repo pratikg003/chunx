@@ -62,10 +62,12 @@ export interface RunTuning {
   tickMs: number
   /** With the broadcaster gone: give up once some chunk has been unrecoverable this long. */
   settleMs: number
+  /** Broadcaster: fail once file reads have kept failing (without a permanent error) this long. */
+  readFailMs: number
   scheduler: Partial<SchedulerTuning>
 }
 
-export const RUN_DEFAULTS: RunTuning = { tickMs: 500, settleMs: 3000, scheduler: {} }
+export const RUN_DEFAULTS: RunTuning = { tickMs: 500, settleMs: 3000, readFailMs: 10_000, scheduler: {} }
 
 /** What BroadcastSession gives a SendRun or ReceiveRun. */
 export interface RunHost {

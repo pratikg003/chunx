@@ -13,6 +13,9 @@ export type { ClientMessage, ServerMessage } from '@signaling/protocol'
 // a broadcast is a binary frame (frame.ts, swarm/protocol.ts). Wire format:
 // docs/specs/protocol.md.
 // ============================================================================
+/** Why a broadcaster sent LEAVE: its copy of the file can't be read any more. */
+export type LeaveReason = 'file-unreadable'
+
 export type DataChannelControlMessage =
     | {
         // broadcaster → each receiver: the file being broadcast
@@ -26,6 +29,9 @@ export type DataChannelControlMessage =
     }
     | {
         // receiver → every peer: I'm out of this transfer (declined, or storage failed)
+        // broadcaster → each receiver: the broadcast is over (cancelled, or failed)
         type: 'LEAVE';
         transferId: string;
+        // broadcaster only, optional: why it stopped. Receivers ignore values they don't know.
+        reason?: LeaveReason;
     }
