@@ -86,13 +86,13 @@ The types are in `client/lib/types.ts` (`DataChannelControlMessage`). `transferI
 | Direction | `type` | Fields |
 |---|---|---|
 | broadcaster → each receiver | `MANIFEST` | `transferId`, `name`, `size` (bytes), `mimeType`, `chunkSize`, `chunkCount` |
-| receiver → every peer, or broadcaster → each receiver | `LEAVE` | `transferId` |
+| receiver → every peer, or broadcaster → each receiver | `LEAVE` | `transferId`, optional `reason` (broadcaster only) |
 
 `chunkCount = ceil(size / chunkSize)`, so an empty file has zero chunks. `readManifest` (`swarm/protocol.ts`) accepts a manifest only if `transferId` is 32 hex chars, `name` is a string of at most 1024 characters and `mimeType` one of at most 255, `chunkSize` is exactly 64 KiB (`CHUNK_SIZE`), `size` is a safe integer from 0 to 64 GiB (`MAX_FILE_SIZE`), and `chunkCount` matches. Anything else is dropped with a logged reason before any per-chunk state exists. A sender refuses a file over 64 GiB, or with a longer name, before it claims the lock.
 
 A string message longer than 64 KiB (`MAX_CONTROL_MESSAGE`) is ignored without being parsed.
 
-`LEAVE` from a receiver means it is out of that transfer: it declined, its storage failed, or it gave up after the broadcaster left (§2.3). A receiver also answers a `MANIFEST` with `LEAVE` (for that `transferId`) while it is still finishing a broadcast whose sender left. Peers drop it from the transfer, and the broadcaster stops waiting for its `DONE`. `LEAVE` from the broadcaster means it cancelled the broadcast. Its channel closing instead means it left (§2.3).
+`LEAVE` from a receiver means it is out of that transfer: it declined, its storage failed, or it gave up after the broadcaster left (§2.3). A receiver also answers a `MANIFEST` with `LEAVE` (for that `transferId`) while it is still finishing a broadcast whose sender left. Peers drop it from the transfer, and the broadcaster stops waiting for its `DONE`. `LEAVE` from the broadcaster means the broadcast is over: it cancelled, or, with `reason: "file-unreadable"`, its copy of the file could no longer be read (§2.3). Receivers show that reason and ignore any `reason` they don't know, or one from a receiver. The broadcaster's channel closing instead means it left (§2.3).
 
 ### 2.2 Binary frame
 
@@ -118,12 +118,14 @@ A file always goes out as a broadcast; a 1:1 transfer is a broadcast to one rece
 1. **Claim.** The broadcaster sends `BROADCAST_CLAIM`. On `BROADCAST_GRANTED`, the receivers are the peers whose DataChannel is open at that moment. Each one gets `MANIFEST`, then a full `BITFIELD`. With no receivers, the lock is released at once.
 2. **Join.** Every member receives automatically. A `MANIFEST` starts a receive run if no run is active and the lock holder is unknown or is the manifest's sender. The receiver creates its chunk store, then sends its `BITFIELD` to every connected peer, and later to every peer whose channel opens while it runs. A receiver adds another receiver to the transfer when that peer's `BITFIELD` arrives; before that it ignores the peer's frames. On adding it, the receiver sends its own `BITFIELD` back if it has stored chunks since it last sent one to that peer: the peer can't have seen `HAVE`s from before it was added.
    - **Late joiners.** A peer whose channel to the broadcaster opens mid-broadcast becomes a receiver. It gets `MANIFEST`, the full `BITFIELD`, then every `HASHES` message sent so far, in order. The broadcaster waits for its `DONE` too.
+   - **Space.** Before creating an OPFS store, a receiver compares the browser's storage estimate (`quota - usage`) with `size`. For a file of 1 GiB or more that leaves under 256 MiB spare, it first asks for persistent storage and estimates again. A file that still doesn't fit fails the run before anything is requested, and the receiver sends `LEAVE`. One that fits with under 256 MiB spare goes ahead with a warning.
    - After the broadcaster has left, nobody can send a newcomer trusted hashes, so it is turned away: nobody sends it a `MANIFEST`, and receivers don't send it their `BITFIELD`.
 3. **Early frames.** A frame for an unknown transfer that arrives while no run is active is buffered (1024 frames at most). The buffer is replayed when that transfer's `MANIFEST` arrives, and cleared when any run starts. This covers another receiver's `BITFIELD` overtaking the broadcaster's `MANIFEST` on a different channel.
 4. **Transfer.** The swarm messages and rules of §2.4.
 5. **Done.** A receiver holding every chunk sends `DONE` to its peers and exports the file (a download, or a file the user picked). It keeps serving chunks until the broadcast ends.
 6. **End.** Once every receiver has sent `DONE` or `LEAVE`, or dropped its channel, the broadcaster sends `BROADCAST_RELEASE`. A receive run ends when the lock changes away from its broadcaster (`BROADCAST_STATE`), or on `LEAVE` from the broadcaster. A receiver whose file is incomplete then discards it. A complete one releases its store after the export.
 7. **Cancel.** The broadcaster sends `LEAVE` to each receiver and `BROADCAST_RELEASE`. The in-band `LEAVE` follows the `MANIFEST` on the same ordered channel, so a receiver can't miss the cancel even if `BROADCAST_STATE` reaches it before the `MANIFEST`.
+   - **Unreadable file.** If reading the file fails with `NotFoundError`, `NotReadableError`, `SecurityError` or `NotAllowedError` (moved, changed, deleted, drive removed), the broadcaster ends the same way, with `LEAVE { reason: "file-unreadable" }`. Any other read error is answered with `REJECT` and retried when the chunk is asked for again. The broadcaster gives up the same way once reads have failed for 10 s (`readFailMs`) without one succeeding. A hash run whose read failed is not cached, so a retry reads it again.
 8. **Sender leaves.** The broadcaster's channel closes without a `LEAVE`, e.g. it closed its page. Leaving the session doesn't release the lock. The server releases it when the socket closes (or, if the connection just dropped, when its grace period ends), after `PEER_LEFT`, so receivers learn that the sender left before the lock change reaches them. Receivers then finish among themselves and ignore the lock from then on.
    - A complete receiver keeps serving until every peer in its swarm is complete (or gone), then ends.
    - A receiver missing a chunk that no connected peer holds, or whose hash it lacks, gives up once that has lasted 3 s (`settleMs`). It sends `LEAVE` and ends with an error saying how many chunks (and MB) can't be recovered.
@@ -143,7 +145,7 @@ The code lives in `client/lib/swarm/`: `protocol.ts` handles encoding and checks
 | `HAVE` | 3 | chunk | empty | A peer that has just verified and stored a chunk |
 | `REQUEST` | 4 | chunk | empty | A peer asking for one chunk |
 | `CANCEL` | 5 | chunk | empty | A peer that no longer needs a requested chunk |
-| `REJECT` | 6 | chunk | empty | A peer that can't serve a `REQUEST`, or the broadcaster while seeding (below) |
+| `REJECT` | 6 | chunk | empty | A peer that can't serve a `REQUEST` (including a failed read), or the broadcaster while seeding (below) |
 | `DONE` | 7 | 0 | empty | A peer that holds every chunk |
 | `HASHES` | 8 | first chunk | n × 32-byte SHA-256 digests of chunks `index … index+n−1`, with 1 ≤ n ≤ 2048 | The broadcaster only, directly to each receiver |
 
