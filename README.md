@@ -13,7 +13,7 @@ When you send to several people, they don't all download from you. As in BitTorr
 
 ## How It Works
 
-1. **Create a session**: open the site, click "Create session", and get a short code (like `AB3CD`).
+1. **Create a session**: open the site, click "Create session", and get a short code (like `AB3CDE`).
 2. **Share the code**: send it through any chat app. Everyone who opens the site and enters the code joins the session, up to 8 people. Every member connects directly to every other member.
 3. **Compare codes (optional)**: each connection shows a four-word code. If both people see the same words, nobody is intercepting that connection (see [Security](#security)).
 4. **Pick a file**: any member drags a file onto the page or browses for one. Everyone else connected starts receiving it automatically and can decline. Only one broadcast runs at a time; the others see "Broadcast in progress" until it ends.
@@ -23,11 +23,11 @@ When you send to several people, they don't all download from you. As in BitTorr
 ## Security
 
 - **Encrypted end to end.** WebRTC encrypts every connection with DTLS. The signaling server only relays connection setup messages; it can see who is in a session and when, but never the file, its name or its size.
-- **Verification codes.** Each side's DTLS certificate fingerprint travels through the signaling server, so a compromised server could swap them and sit in the middle of a connection. To rule that out, each connection shows a four-word code (44 bits) made from both fingerprints. Different words on the two screens mean someone is in the middle. Nothing extra is sent to compute it. Comparing is optional, but worth doing for sensitive files or on an untrusted network.
+- **Verification codes.** Each side's DTLS certificate fingerprint travels through the signaling server, so a compromised server could swap them and sit in the middle of a connection. To rule that out, each connection shows a four-word code (44 bits) made from both fingerprints. Different words on the two screens mean someone is in the middle: tapping "They don't match" closes that connection at once, so nothing more passes over it. Nothing extra is sent to compute the code. Comparing is optional, but worth doing for sensitive files or on an untrusted network.
 - **Checked chunks.** In a broadcast, a receiver could alter the chunks it passes on. So the sender sends the SHA-256 of every chunk directly to every receiver, and each chunk is checked before it is stored or passed on. A bad chunk is thrown away and fetched again from someone else. A peer that sends 3 bad chunks is disconnected.
 - **Limits.**
   - There is no TURN relay, so peers behind some networks (strict firewalls, symmetric NATs) can't connect to each other.
-  - Anyone with the code can join a session.
+  - Anyone with the code can join a session. Codes are 6 characters (about a billion), and the server limits how many sessions each address can create and how many codes it can try.
   - Everyone connected receives a broadcast automatically, and sees the file's name and size.
 
 ## Tech Stack

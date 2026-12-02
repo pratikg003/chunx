@@ -15,19 +15,20 @@ Every message is a JSON object with a `type` field.
 
 | Direction | `type` | Fields | Notes |
 |---|---|---|---|
-| C→S | `CREATE_SESSION` | — | Server replies `SESSION_CREATED`. The creator is **not** a member: the session starts empty |
-| C→S | `JOIN_SESSION` | `code` | Reply `JOINED`, `SESSION_NOT_FOUND` or `SESSION_FULL`. Every other member gets `PEER_JOINED`. Ignored from a socket that is already a member |
-| C→S | `RESUME_SESSION` | `code`, `peerId`, `resumeToken`, `holding: boolean` | Rebinds a new socket to an existing member, or restores a session the server lost (see **Reconnecting**). Reply `RESUMED` or `RESUME_FAILED`. Ignored from a socket that is already a member |
+| C→S | `CREATE_SESSION` | — | Server replies `SESSION_CREATED` or `RATE_LIMITED`. The creator is **not** a member: the session starts empty |
+| C→S | `JOIN_SESSION` | `code` | Reply `JOINED`, `SESSION_NOT_FOUND`, `SESSION_FULL` or `RATE_LIMITED`. Every other member gets `PEER_JOINED`. Ignored from a socket that is already a member |
+| C→S | `RESUME_SESSION` | `code`, `peerId`, `resumeToken`, `holding: boolean` | Rebinds a new socket to an existing member, or restores a session the server lost (see **Reconnecting**). Reply `RESUMED`, `RESUME_FAILED` or `RATE_LIMITED`. Ignored from a socket that is already a member |
 | C→S | `OFFER` / `ANSWER` | `to`, `sdp: RTCSessionDescriptionInit` | Routed to member `to` as `{ type, from, sdp }` |
 | C→S | `ICE_CANDIDATE` | `to`, `candidate: RTCIceCandidateInit` | Routed to member `to` as `{ type, from, candidate }` |
 | C→S | `BROADCAST_CLAIM` / `BROADCAST_RELEASE` | — | Broadcast lock, see below |
-| S→C | `SESSION_CREATED` | `code` | |
+| S→C | `SESSION_CREATED` | `code` | 6 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `0/O/1/I`), about 1.07 billion codes, drawn with a CSPRNG |
 | S→C | `JOINED` | `peerId`, `resumeToken`, `peers: string[]`, `broadcastHolder: string \| null` | Your own ID, the secret that resumes it (22 base64url chars, 16 random bytes), the IDs of the members already there, and who holds the lock |
 | S→C | `RESUMED` | `connect: string[]` | You are the same member again. The messages held for you follow, in order. Offer to each peer in `connect` (only ever non-empty in a restored session) |
 | S→C | `RESUME_FAILED` | — | You are no longer a member: join again as a new one |
 | S→C | `PEER_JOINED` / `PEER_LEFT` | `peerId` | Sent to every other member when someone joins, or leaves (see **Reconnecting** for when that is) |
 | S→C | `SESSION_NOT_FOUND` | — | |
 | S→C | `SESSION_FULL` | `max: number` | The session already has `max` (`MAX_PEERS`) members |
+| S→C | `RATE_LIMITED` | `retryAfterMs: number` | A create, join or resume refused under **Limits**; nothing changed. Try again after `retryAfterMs` (whole seconds, at least 1000) |
 | S→C | `OFFER` / `ANSWER` | `from`, `sdp` | |
 | S→C | `ICE_CANDIDATE` | `from`, `candidate` | |
 | S→C | `BROADCAST_GRANTED` | — | To the claimer |
@@ -51,20 +52,29 @@ Every message is a JSON object with a `type` field.
 - **Client.** After an unexpected close the client reconnects with backoff: 0.5 s doubling to 10 s, each delay varied by ±20%. It also reconnects if it has heard nothing for 70 s. It closes a socket it gives up on with code 4000, so the server holds its place. On each new socket it sends `RESUME_SESSION` with the `peerId` and `resumeToken` from `JOINED`, plus `holding: true` if it is broadcasting. Messages it sends meanwhile wait until `RESUMED`. A claim with no answer after 10 s fails on the client. WebRTC links are not touched by any of this.
 - **Resume.** With a known member and the right token, the server binds the new socket and sends `RESUMED { connect: [] }`, then the held messages. If the member's old socket still looks open (the server hasn't noticed it died), the server unbinds it first, then terminates it.
 - **Restore.** A server restart forgets every session. A `RESUME_SESSION` for an unknown `code` recreates that session with the resumer as a member, keeping its `peerId` and token. For `GRACE_MS` after that, the server lets in other members who resume with a `peerId` it doesn't know (if the `peerId` is well-formed and unused, and the session isn't full). Members that rejoin this way are already connected to each other, so nobody is told about them. Anyone who joined the recreated session with `JOIN_SESSION` in the meantime gets `PEER_JOINED` for each one who comes back, and is listed in that member's `RESUMED.connect`, so the returning member makes the offer. A member that resumes with `holding: true` while the lock is free takes it, and everyone gets `BROADCAST_STATE`. When the window closes with the lock still free, everyone gets `BROADCAST_STATE { holder: null }`. That ends receive runs whose sender finished or never came back.
+- **Rate limits.** A resume of a member the server still holds is never rate-limited, but a restore counts as a join (see **Limits**). A client refused with `RATE_LIMITED` while resuming keeps its socket and sends `RESUME_SESSION` again after `retryAfterMs`; refused on its first `JOIN_SESSION`, it stops and says so.
 - **Failure.** `RESUME_FAILED` covers a wrong token, a malformed request, and a member who is gone (its grace period ended) from a session that isn't being restored. The client shows that it is out of the session. If it holds no transfer it joins again at once as a new member; otherwise it asks first.
 
 **Limits** (`signaling-server/src/config.ts`, overridable by environment variable):
 - `MAX_PEERS` (default 8): members per session.
 - `SESSION_TTL_MS` (default 60 000): a session with no members is deleted after this long. The timer starts at creation and whenever the last member leaves (members in their grace period still count), and a join cancels it.
 - `GRACE_MS` (default 15 000): how long a dropped member keeps its place, and how long a restored session accepts its old members back.
-- `RESUME_QUEUE_MAX` (default 256): messages held for a member in its grace period.
-- There is no limit on how many sessions one IP address can create; the TTL only bounds how long unused ones live.
+- `RESUME_QUEUE_MAX` (default 256) and `RESUME_QUEUE_MAX_BYTES` (default 1 MiB, counted as JSON length): messages held for a member in its grace period.
+- `MAX_SESSIONS` (default 10 000): sessions the server holds. Past it, `CREATE_SESSION` and a restore that would create a session get `RATE_LIMITED` (60 s).
+- `MAX_PAYLOAD` (default 64 KiB): largest WebSocket message. A bigger one closes the socket with 1009, which starts a grace period like any unexpected close.
+- `MESSAGE_RATE` / `MESSAGE_BURST` (default 50 a second, bursts of 200): messages per socket. One more closes the socket with 1008 (again a grace period, not a leave).
+- Per client IP address, as token buckets that refill evenly over a minute (the number is also the burst):
+  - `CREATE_LIMIT` (default 10): `CREATE_SESSION`s.
+  - `JOIN_LIMIT` (default 30): `JOIN_SESSION`s, plus `RESUME_SESSION`s that restore a session or rejoin a restored one.
+  - `FAILED_JOIN_LIMIT` (default 10): joins for an unknown code and failed resumes. While it is used up, **every** `JOIN_SESSION` and `RESUME_SESSION` from that address gets `RATE_LIMITED`, even for a real code, so a guesser learns nothing more. Ten guesses a minute against, say, 1 000 live sessions find one about every ten weeks from one address.
+- `ALLOWED_ORIGINS` (default empty): comma-separated origins allowed to open a socket. Empty allows all (development). Otherwise a socket with another `Origin`, or none, is refused with HTTP 403.
+- `TRUST_PROXY` (default 0): reverse proxies in front of the server. With N > 0, the client's address is the Nth entry from the end of `X-Forwarded-For`; with 0 the header is ignored, because a client can write anything in it.
 
 Session flow (full mesh, `client/lib/peerManager.ts`):
 1. "Create" opens a temporary socket and sends `CREATE_SESSION`. It closes that socket when the code arrives; the empty session waits up to `SESSION_TTL_MS` for its first member.
 2. Every member (creator or joiner) then opens a fresh socket on `/session/[code]` and sends `JOIN_SESSION`. The `?role=` query parameter no longer affects connecting.
 3. The newest member connects to every peer in `JOINED.peers`: one `RTCPeerConnection` and one DataChannel per peer, and `OFFER { to }` to each. Older members wait for that newcomer's `OFFER` (they learn of it from `PEER_JOINED`) and reply `ANSWER` to its `from`. Each pair is started by exactly one side, so offers never cross. ICE candidates that arrive before the offer are kept until it does.
-4. Losing the signaling socket doesn't touch any connection: the member resumes (above). `PEER_LEFT` closes and removes that peer's connection. A connection whose state becomes `failed` or `closed`, or whose DataChannel closes, is dropped without retry and listed as failed until the peer leaves. Only answering an offer is tried again, once, and only if it failed before the `ANSWER` was sent: a new connection then answers the same `OFFER`. A peer dropped for sending bad chunks (§2.4) is closed and listed the same way. A member that reloads joins again with a new `peerId`, so it counts as a new peer.
+4. Losing the signaling socket doesn't touch any connection: the member resumes (above). `PEER_LEFT` closes and removes that peer's connection. A connection whose state becomes `failed` or `closed`, or whose DataChannel closes, is dropped without retry and listed as failed until the peer leaves. Only answering an offer is tried again, once, and only if it failed before the `ANSWER` was sent: a new connection then answers the same `OFFER`. A peer dropped for sending bad chunks (§2.4), or whose verification code the user marked as not matching, is closed and listed the same way, so nothing more passes between the two. A member that reloads joins again with a new `peerId`, so it counts as a new peer.
 
 ## 2. DataChannel
 
@@ -78,7 +88,9 @@ The types are in `client/lib/types.ts` (`DataChannelControlMessage`). `transferI
 | broadcaster → each receiver | `MANIFEST` | `transferId`, `name`, `size` (bytes), `mimeType`, `chunkSize`, `chunkCount` |
 | receiver → every peer, or broadcaster → each receiver | `LEAVE` | `transferId` |
 
-`chunkCount = ceil(size / chunkSize)`, so an empty file has zero chunks. `parseManifest` (`swarm/protocol.ts`) accepts a manifest only if `transferId` is 32 hex chars, `name`/`mimeType` are strings, `size` is a safe integer ≥ 0, `chunkSize` is > 0, and `chunkCount` matches.
+`chunkCount = ceil(size / chunkSize)`, so an empty file has zero chunks. `readManifest` (`swarm/protocol.ts`) accepts a manifest only if `transferId` is 32 hex chars, `name` is a string of at most 1024 characters and `mimeType` one of at most 255, `chunkSize` is exactly 64 KiB (`CHUNK_SIZE`), `size` is a safe integer from 0 to 64 GiB (`MAX_FILE_SIZE`), and `chunkCount` matches. Anything else is dropped with a logged reason before any per-chunk state exists. A sender refuses a file over 64 GiB, or with a longer name, before it claims the lock.
+
+A string message longer than 64 KiB (`MAX_CONTROL_MESSAGE`) is ignored without being parsed.
 
 `LEAVE` from a receiver means it is out of that transfer: it declined, its storage failed, or it gave up after the broadcaster left (§2.3). A receiver also answers a `MANIFEST` with `LEAVE` (for that `transferId`) while it is still finishing a broadcast whose sender left. Peers drop it from the transfer, and the broadcaster stops waiting for its `DONE`. `LEAVE` from the broadcaster means it cancelled the broadcast. Its channel closing instead means it left (§2.3).
 
