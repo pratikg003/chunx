@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { SignalingClient } from '@/lib/signalingClient'
+import { SessionConnection, type ConnectionStatus } from '@/lib/sessionConnection'
 import { SIGNALING_URL } from '@/lib/config'
 import { createPeerManager, type PeerInfo } from '@/lib/peerManager'
 import { fromDataChannel } from '@/lib/swarm/channel'
@@ -33,15 +34,21 @@ export function useSession(code: string | undefined) {
   const [peers, setPeers] = useState<PeerInfo[]>([])
   const [view, setView] = useState<BroadcastView>(EMPTY_VIEW)
   const [error, setError] = useState<SessionError | null>(null)
+  const [connection, setConnection] = useState<ConnectionStatus>('connecting')
+  // Bumped to join the session again from scratch, as a new member.
+  const [generation, setGeneration] = useState(0)
   // False while server-rendering; never changes after that.
   const canSave = useSyncExternalStore(noSubscribe, () => savePicker() !== null, () => false)
   const teardownRef = useRef<(() => void) | null>(null)
+  const restartRef = useRef(() => {})
   const broadcastRef = useRef<BroadcastSession | null>(null)
 
   useEffect(() => {
     if (!code) return
 
-    const signaling = new SignalingClient(SIGNALING_URL)
+    const socket = new SignalingClient(SIGNALING_URL)
+    // `broadcast` is created below; the connection only asks it on reconnect.
+    const signaling = new SessionConnection({ code, client: socket, holding: () => broadcast.isBroadcasting() })
     const manager = createPeerManager(signaling)
     const broadcast = new BroadcastSession({
       sendSignal: (msg) => signaling.send(msg),
@@ -49,6 +56,13 @@ export function useSession(code: string | undefined) {
       autoDownload: savePicker() === null,
     })
     broadcastRef.current = broadcast
+    const offStatus = signaling.onStatus((status) => {
+      setConnection(status)
+      // Out of the session (away past the server's grace period). With
+      // nothing to lose, join again at once as a new member; otherwise the
+      // page offers to.
+      if (status === 'lost' && !broadcast.getView().transfer) restartRef.current()
+    })
 
     // Progress changes per chunk; render at most every VIEW_THROTTLE_MS.
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -78,13 +92,15 @@ export function useSession(code: string | undefined) {
       else broadcast.handleSignal(msg)
     })
 
-    // Every member joins the same way; the PeerManager connects to the others.
-    signaling.send({ type: 'JOIN_SESSION', code })
+    // Every member joins the same way (SessionConnection sends JOIN_SESSION
+    // when the socket opens); the PeerManager connects to the others.
 
     // For the e2e tests: counters and view of the current broadcast. The check
     // is written out here so that normal production builds drop this code.
     if (process.env.NODE_ENV !== 'production' || process.env.NEXT_PUBLIC_E2E_HOOKS === '1') {
-      (window as unknown as { __broadcast?: BroadcastSession }).__broadcast = broadcast
+      const w = window as unknown as { __broadcast?: BroadcastSession; __signaling?: SessionConnection }
+      w.__broadcast = broadcast
+      w.__signaling = signaling
     }
 
     let done = false
@@ -93,6 +109,7 @@ export function useSession(code: string | undefined) {
       done = true
       if (timer) clearTimeout(timer)
       offView()
+      offStatus()
       unsub()
       broadcast.destroy()
       manager.destroy()
@@ -100,7 +117,20 @@ export function useSession(code: string | undefined) {
     }
     teardownRef.current = teardown
     return teardown
-  }, [code])
+  }, [code, generation])
+
+  /** Forget this membership's state and join again as a new member. */
+  const restart = () => {
+    teardownRef.current?.()
+    setSelfId(null)
+    setPeers([])
+    setView(EMPTY_VIEW)
+    setConnection('connecting')
+    setGeneration((g) => g + 1)
+  }
+  useEffect(() => {
+    restartRef.current = restart
+  })
 
   /** Pick where to save the incoming file. Must run inside a click handler. */
   async function pickSaveLocation() {
@@ -125,6 +155,10 @@ export function useSession(code: string | undefined) {
     cancel: () => broadcastRef.current?.cancel(),
     decline: () => broadcastRef.current?.decline(),
     pickSaveLocation,
+    /** The signaling connection, for the connection banner. */
+    connection,
+    /** Join again as a new member, after the server let us go (`connection === 'lost'`). */
+    rejoin: restart,
     /** Close every connection and the signaling socket. */
     leave: () => teardownRef.current?.(),
   }

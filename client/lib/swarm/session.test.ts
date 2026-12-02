@@ -187,7 +187,7 @@ function network(n: number, channelOpts: (from: string, to: string) => ChannelOp
   const join = (id: string) => {
     present.add(id)
     lock.sessions.set(id, sessions[index(id)])
-    sessions[index(id)].handleSignal({ type: 'JOINED', peerId: id, peers: [], broadcastHolder: lock.holder })
+    sessions[index(id)].handleSignal({ type: 'JOINED', peerId: id, resumeToken: 'token', peers: [], broadcastHolder: lock.holder })
     for (const other of present) {
       if (other === id) continue
       connect(id, other)
@@ -566,6 +566,23 @@ describe('BroadcastSession', () => {
     await vi.waitFor(() => expect(sendView(sessions[0]).phase).toBe('sent'), WAIT)
     expect(receiveView(sessions[1]).peers).toBe(2)
     expect(await sameBytes(handles[0].written[0], bytes)).toBe(true)
+  })
+
+  it('fails a claim the server never answers, and gives back a grant that comes too late', async () => {
+    const sent: ClientMessage[] = []
+    const session = new BroadcastSession({ sendSignal: (m) => sent.push(m), claimTimeoutMs: 50 })
+    live.push(session)
+    session.handleSignal({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: [], broadcastHolder: null })
+    session.startBroadcast(seededFile(10).file)
+    expect(sent).toEqual([{ type: 'BROADCAST_CLAIM' }])
+    expect(sendView(session).phase).toBe('claiming')
+
+    await vi.waitFor(() => expect(sendView(session).phase).toBe('failed'))
+    expect(sendView(session).error).toMatch(/reach the server/)
+    expect(session.isBroadcasting()).toBe(false)
+
+    session.handleSignal({ type: 'BROADCAST_GRANTED' })
+    expect(sent.at(-1)).toEqual({ type: 'BROADCAST_RELEASE' })
   })
 
   it('fails the send when nobody is connected', async () => {

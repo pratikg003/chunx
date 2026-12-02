@@ -2,7 +2,7 @@ import { defineConfig, devices } from '@playwright/test'
 
 // Ports are separate from the dev defaults (3000 / 8081) so the test servers
 // don't collide with servers you already have running.
-const SIGNALING_PORT = 8091
+export const SIGNALING_PORT = 8091
 const APP_PORT = 3100
 
 // E2E_PROD=1 tests production builds of both packages instead of the dev
@@ -38,7 +38,8 @@ export default defineConfig({
     webServer: [
         {
             command: signalingCommand,
-            env: { PORT: String(SIGNALING_PORT) },
+            // E2E_HOOKS enables POST /__test/restart (e2e/signaling.spec.ts).
+            env: { PORT: String(SIGNALING_PORT), E2E_HOOKS: '1' },
             url: `http://localhost:${SIGNALING_PORT}/health`,
             reuseExistingServer: false,
         },

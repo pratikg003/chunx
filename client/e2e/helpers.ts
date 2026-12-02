@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test'
+import { expect, type Browser, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
+import { SIGNALING_PORT } from '../playwright.config'
+
+/** The test signaling server (see playwright.config.ts). */
+export const SIGNALING_HTTP = `http://localhost:${SIGNALING_PORT}`
 
 /**
  * Opens the home page and waits until React has hydrated it. The page is
@@ -17,17 +21,55 @@ export async function gotoHome(page: Page) {
     await input.fill('')
 }
 
+/** Cuts one page's signaling socket, as a network blip would. */
+export interface SignalingCutter {
+    /** Closes the page's signaling socket and refuses new ones for `ms`. */
+    cut(ms: number): void
+}
+
+/**
+ * Routes a context's signaling WebSockets through Playwright, so a test can
+ * cut them. Must run before the context's pages open a socket.
+ */
+export async function routeSignaling(ctx: BrowserContext): Promise<SignalingCutter> {
+    let refuseUntil = 0
+    const open = new Set<WebSocketRoute>()
+    await ctx.routeWebSocket(new RegExp(`:${SIGNALING_PORT}/?$`), (ws) => {
+        if (Date.now() < refuseUntil) {
+            ws.close({ code: 1011, reason: 'cut by the test' })
+            return
+        }
+        ws.connectToServer()
+        open.add(ws)
+        ws.onClose(() => open.delete(ws))
+    })
+    return {
+        cut(ms) {
+            refuseUntil = Date.now() + ms
+            for (const ws of open) ws.close({ code: 1011, reason: 'cut by the test' })
+            open.clear()
+        },
+    }
+}
+
 /**
  * `n` members in one session, each in its own browser context (downloads
  * instead of a save picker), all connected to each other. Page 0 created it.
+ * With `routeSignaling`, `cutters[i]` can cut page i's signaling socket.
  * Close the contexts when done.
  */
-export async function openSession(browser: Browser, n: number): Promise<{ contexts: BrowserContext[]; pages: Page[] }> {
+export async function openSession(
+    browser: Browser,
+    n: number,
+    opts: { routeSignaling?: boolean } = {},
+): Promise<{ contexts: BrowserContext[]; pages: Page[]; cutters: SignalingCutter[] }> {
     const contexts: BrowserContext[] = []
     const pages: Page[] = []
+    const cutters: SignalingCutter[] = []
     for (let i = 0; i < n; i++) {
         const ctx = await browser.newContext()
         await ctx.addInitScript(removeSavePicker)
+        if (opts.routeSignaling) cutters.push(await routeSignaling(ctx))
         contexts.push(ctx)
         pages.push(await ctx.newPage())
     }
@@ -41,7 +83,7 @@ export async function openSession(browser: Browser, n: number): Promise<{ contex
     for (const page of pages) {
         await expect(page.locator('[data-testid=peer-row][data-state=connected]')).toHaveCount(n - 1, { timeout: 20_000 })
     }
-    return { contexts, pages }
+    return { contexts, pages, cutters }
 }
 
 /** Deterministic pseudo-random bytes (mulberry32), so failures are reproducible. */

@@ -2,21 +2,18 @@ import { WebSocket } from "ws";
 import {
     claimBroadcast,
     createSession,
-    getAllPeers,
+    detachPeer,
     getMembership,
-    getOtherPeers,
-    getPeer,
     joinSession,
     releaseBroadcast,
-    removePeer,
+    resumeSession,
+    sendToAll,
+    sendToOthers,
+    sendToPeer,
 } from "./sessionManager";
-import type { ClientMessage, ServerMessage } from "./protocol";
+import type { ClientMessage } from "./protocol";
 import { send } from "./send";
 import { MAX_PEERS } from "./config";
-
-function sendAll(sockets: WebSocket[], message: ServerMessage) {
-    for (const ws of sockets) send(ws, message);
-}
 
 export function handleMessage(ws: WebSocket, raw: string) {
     let message: ClientMessage;
@@ -44,12 +41,27 @@ export function handleMessage(ws: WebSocket, raw: string) {
                 send(ws, {
                     type: 'JOINED',
                     peerId: result.peerId,
+                    resumeToken: result.resumeToken,
                     peers: result.peers,
                     broadcastHolder: result.broadcastHolder,
                 });
-                sendAll(getOtherPeers(ws), { type: 'PEER_JOINED', peerId: result.peerId });
+                sendToOthers(ws, { type: 'PEER_JOINED', peerId: result.peerId });
             }
             // 'already_joined' is ignored
+            break;
+        }
+
+        case 'RESUME_SESSION': {
+            const result = resumeSession(ws, message);
+            if (result.status === 'failed') {
+                send(ws, { type: 'RESUME_FAILED' });
+            } else if (result.status === 'ok') {
+                send(ws, { type: 'RESUMED', connect: result.connect });
+                for (const queued of result.queued) send(ws, queued);
+                if (result.lockTaken) {
+                    sendToAll(ws, { type: 'BROADCAST_STATE', holder: getMembership(ws)!.peerId });
+                }
+            }
             break;
         }
 
@@ -59,12 +71,11 @@ export function handleMessage(ws: WebSocket, raw: string) {
         case 'ICE_CANDIDATE': {
             const from = getMembership(ws)?.peerId;
             if (!from || typeof message.to !== 'string') break;
-            const target = getPeer(ws, message.to);
-            if (!target) break; // unknown peer or ourselves: drop
+            // An unknown peer or ourselves: dropped.
             if (message.type === 'ICE_CANDIDATE') {
-                send(target, { type: 'ICE_CANDIDATE', from, candidate: message.candidate });
+                sendToPeer(ws, message.to, { type: 'ICE_CANDIDATE', from, candidate: message.candidate });
             } else {
-                send(target, { type: message.type, from, sdp: message.sdp });
+                sendToPeer(ws, message.to, { type: message.type, from, sdp: message.sdp });
             }
             break;
         }
@@ -78,14 +89,14 @@ export function handleMessage(ws: WebSocket, raw: string) {
             }
             send(ws, { type: 'BROADCAST_GRANTED' });
             if (result.changed) {
-                sendAll(getAllPeers(ws), { type: 'BROADCAST_STATE', holder: getMembership(ws)!.peerId });
+                sendToAll(ws, { type: 'BROADCAST_STATE', holder: getMembership(ws)!.peerId });
             }
             break;
         }
 
         case 'BROADCAST_RELEASE': {
             if (releaseBroadcast(ws)) {
-                sendAll(getAllPeers(ws), { type: 'BROADCAST_STATE', holder: null });
+                sendToAll(ws, { type: 'BROADCAST_STATE', holder: null });
             }
             break;
         }
@@ -98,11 +109,14 @@ export function handleMessage(ws: WebSocket, raw: string) {
     }
 }
 
-export function handleClose(ws: WebSocket) {
-    const left = removePeer(ws);
-    if (!left) return;
-    sendAll(left.remaining, { type: 'PEER_LEFT', peerId: left.peerId });
-    if (left.lockReleased) {
-        sendAll(left.remaining, { type: 'BROADCAST_STATE', holder: null });
-    }
+/** Close codes for a socket closed on purpose: 1000 by the client, 1001 as its page went away. */
+const LEAVING_CODES = new Set([1000, 1001]);
+
+/**
+ * A socket closed. A member that closed it on purpose leaves at once. Any
+ * other close (1006 for a dropped connection, for instance) keeps its place
+ * for GRACE_MS in case it resumes; the others get PEER_LEFT only after that.
+ */
+export function handleClose(ws: WebSocket, code?: number) {
+    detachPeer(ws, code !== undefined && LEAVING_CODES.has(code));
 }

@@ -76,7 +76,7 @@ beforeEach(() => {
 
 describe('who starts each connection', () => {
   it('the newest member offers to every peer already in the session', () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a', 'b', 'c'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a', 'b', 'c'], broadcastHolder: null })
 
     expect(links.map((l) => [l.peerId, l.role, l.handshakeStarted])).toEqual([
       ['a', 'initiator', true],
@@ -96,14 +96,28 @@ describe('who starts each connection', () => {
     ])
   })
 
+  it('after a signaling reconnect, keeps its links and offers only to those RESUMED lists', () => {
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a'], broadcastHolder: null })
+    linkTo('a')!.open()
+    signaling.deliver({ type: 'RESUMED', connect: [] })
+    expect(links).toHaveLength(1)
+
+    // A restored session: 'fresh' joined while we were away and waits for our offer.
+    signaling.deliver({ type: 'RESUMED', connect: ['a', 'fresh'] })
+    expect(links.map((l) => [l.peerId, l.role])).toEqual([['a', 'initiator'], ['fresh', 'initiator']])
+    expect(linkTo('a')!.closed).toBe(false)
+    expect(signaling.sent.at(-1)).toMatchObject({ type: 'OFFER', to: 'fresh' })
+    expect(manager.getPeers().map((p) => [p.peerId, p.state])).toEqual([['a', 'connected'], ['fresh', 'connecting']])
+  })
+
   it('the first member offers to nobody', () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: [], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: [], broadcastHolder: null })
     expect(links).toEqual([])
     expect(signaling.sent).toEqual([])
   })
 
   it('waits for a later member to offer, then answers it', async () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: [], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: [], broadcastHolder: null })
     signaling.deliver({ type: 'PEER_JOINED', peerId: 'late' })
 
     expect(links).toEqual([])
@@ -117,7 +131,7 @@ describe('who starts each connection', () => {
   })
 
   it('ignores a second offer from a peer it already has a connection to', () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a'], broadcastHolder: null })
     signaling.deliver({ type: 'OFFER', from: 'a', sdp: SDP })
     signaling.deliver({ type: 'PEER_JOINED', peerId: 'b' })
     signaling.deliver({ type: 'OFFER', from: 'b', sdp: SDP })
@@ -126,7 +140,7 @@ describe('who starts each connection', () => {
   })
 
   it('routes ANSWER and ICE_CANDIDATE to the connection they came from', async () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a', 'b'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a', 'b'], broadcastHolder: null })
     signaling.deliver({ type: 'ANSWER', from: 'b', sdp: SDP })
     signaling.deliver({ type: 'ICE_CANDIDATE', from: 'a', candidate: { candidate: 'cand-a' } })
     signaling.deliver({ type: 'ICE_CANDIDATE', from: 'stranger', candidate: { candidate: 'x' } })
@@ -138,7 +152,7 @@ describe('who starts each connection', () => {
   })
 
   it('keeps ICE candidates that arrive before the offer, and passes them on after it', async () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: [], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: [], broadcastHolder: null })
     signaling.deliver({ type: 'PEER_JOINED', peerId: 'b' })
     signaling.deliver({ type: 'ICE_CANDIDATE', from: 'b', candidate: { candidate: 'early' } })
     signaling.deliver({ type: 'OFFER', from: 'b', sdp: SDP })
@@ -148,7 +162,7 @@ describe('who starts each connection', () => {
   })
 
   it('adds `to` to the ICE candidates a connection sends', () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a'], broadcastHolder: null })
     linkTo('a')!.sendSignal({ type: 'ICE_CANDIDATE', candidate: { candidate: 'mine' } })
     expect(signaling.sent.at(-1)).toEqual({ type: 'ICE_CANDIDATE', to: 'a', candidate: { candidate: 'mine' } })
   })
@@ -161,7 +175,7 @@ describe('connected peers', () => {
       expect(link).toBe(linkTo(peerId))
       connected.push(peerId)
     })
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a'], broadcastHolder: null })
 
     linkTo('a')!.open()
     expect(connected).toEqual(['a'])
@@ -175,7 +189,7 @@ describe('connected peers', () => {
 
   it("shows the code as unavailable if it can't be computed", async () => {
     computeCode.mockRejectedValueOnce(new Error('no fingerprint'))
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a'], broadcastHolder: null })
     linkTo('a')!.open()
     await flush()
     expect(manager.getPeers()[0].code).toBe('unavailable')
@@ -184,7 +198,7 @@ describe('connected peers', () => {
   it('reports list changes to listeners', () => {
     const snapshots: string[][] = []
     manager.onChange((peers) => snapshots.push(peers.map((p) => `${p.peerId}:${p.state}`)))
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a'], broadcastHolder: null })
     signaling.deliver({ type: 'PEER_JOINED', peerId: 'b' })
     linkTo('a')!.open()
     expect(snapshots).toEqual([['a:connecting'], ['a:connecting', 'b:connecting'], ['a:connected', 'b:connecting']])
@@ -195,7 +209,7 @@ describe('clean-up', () => {
   it('closes and removes a peer that leaves, keeping the others', () => {
     const left: Array<[string, string]> = []
     manager.onPeerLeft((peerId, reason) => left.push([peerId, reason]))
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a', 'b'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a', 'b'], broadcastHolder: null })
     linkTo('a')!.open()
     linkTo('b')!.open()
 
@@ -212,7 +226,7 @@ describe('clean-up', () => {
   })
 
   it('removes a peer that left before it ever offered', () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: [], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: [], broadcastHolder: null })
     signaling.deliver({ type: 'PEER_JOINED', peerId: 'b' })
     signaling.deliver({ type: 'PEER_LEFT', peerId: 'b' })
     expect(manager.getPeers()).toEqual([])
@@ -226,7 +240,7 @@ describe('clean-up', () => {
   ])('drops a peer on %s, keeps it listed as failed until it leaves', (_, breakIt) => {
     const left: Array<[string, string]> = []
     manager.onPeerLeft((peerId, reason) => left.push([peerId, reason]))
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a'], broadcastHolder: null })
     const link = linkTo('a')!
     link.open()
 
@@ -246,7 +260,7 @@ describe('clean-up', () => {
   })
 
   it('ignores a transient disconnected state', () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a'], broadcastHolder: null })
     linkTo('a')!.open()
     linkTo('a')!.setState('disconnected')
     expect(manager.getPeers()[0].state).toBe('connected')
@@ -263,7 +277,7 @@ describe('clean-up', () => {
     beforeEach(() => {
       left = []
       manager.onPeerLeft((...args) => left.push(args))
-      signaling.deliver({ type: 'JOINED', peerId: 'me', peers: [], broadcastHolder: null })
+      signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: [], broadcastHolder: null })
       signaling.deliver({ type: 'PEER_JOINED', peerId: 'b' })
     })
     afterEach(() => {
@@ -326,7 +340,7 @@ describe('clean-up', () => {
   })
 
   it('destroy closes every connection and stops listening', () => {
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a', 'b'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a', 'b'], broadcastHolder: null })
     manager.destroy()
     expect(links.every((l) => l.closed)).toBe(true)
     expect(signaling.listenerCount).toBe(0)
@@ -336,7 +350,7 @@ describe('clean-up', () => {
   it('does not report a connection opening after destroy', () => {
     const connected = vi.fn()
     manager.onPeerConnected(connected)
-    signaling.deliver({ type: 'JOINED', peerId: 'me', peers: ['a'], broadcastHolder: null })
+    signaling.deliver({ type: 'JOINED', peerId: 'me', resumeToken: 'token', peers: ['a'], broadcastHolder: null })
     manager.destroy()
     linkTo('a')!.open()
     expect(connected).not.toHaveBeenCalled()

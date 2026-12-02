@@ -3,6 +3,7 @@ import { useRouter } from 'next/router'
 import { SearchX, Users } from 'lucide-react'
 import { useSession, type SessionError } from '@/hooks/useSession'
 import { BroadcastPanel } from '@/components/BroadcastPanel'
+import { ConnectionBanner } from '@/components/ConnectionBanner'
 import { Modal } from '@/components/Modal'
 import { PeerList, VerifyStatus } from '@/components/PeerList'
 import { leaveWarning } from '@/lib/leaveWarning'
@@ -35,17 +36,29 @@ export default function SessionPage() {
     useEffect(() => {
         warningRef.current = warning
     }, [warning])
-    const [confirmLeave, setConfirmLeave] = useState<string | null>(null)
+    // Leaving, or rejoining as a new member (which drops the current transfer too).
+    const [confirm, setConfirm] = useState<{ message: string; action: 'leave' | 'rejoin' } | null>(null)
 
     function leaveNow() {
-        setConfirmLeave(null)
+        setConfirm(null)
         session.leave()
         router.push('/')
     }
 
+    function rejoinNow() {
+        setConfirm(null)
+        setVerify({})
+        session.rejoin()
+    }
+
     function requestLeave() {
-        if (warning) setConfirmLeave(warning)
+        if (warning) setConfirm({ message: warning, action: 'leave' })
         else leaveNow()
+    }
+
+    function requestRejoin() {
+        if (warning) setConfirm({ message: warning, action: 'rejoin' })
+        else rejoinNow()
     }
 
     // Closing or reloading the tab: the browser's own prompt.
@@ -71,7 +84,7 @@ export default function SessionPage() {
             }
             undoing = true
             window.history.go(1)
-            setConfirmLeave(warningRef.current)
+            if (warningRef.current) setConfirm({ message: warningRef.current, action: 'leave' })
             return false
         })
         return () => router.beforePopState(() => true)
@@ -98,6 +111,7 @@ export default function SessionPage() {
             >
                 <div className="relative z-10 bg-neutral-900/70 backdrop-blur-2xl rounded-[calc(1.5rem-1px)] p-6 sm:p-10 flex flex-col w-full h-full">
                     {error ? <JoinError error={error} code={code} /> : <>
+                        <ConnectionBanner status={session.connection} onRejoin={requestRejoin} />
 
                         {/* Header Section */}
                         <div className="mb-10 text-center">
@@ -175,7 +189,7 @@ export default function SessionPage() {
                             <BroadcastPanel
                                 view={broadcast}
                                 connected={view === 'connected'}
-                                sendDisabled={anyMismatch}
+                                sendDisabled={anyMismatch || session.connection !== 'connected'}
                                 canSave={session.canSave}
                                 onFile={session.startBroadcast}
                                 onCancel={session.cancel}
@@ -186,14 +200,14 @@ export default function SessionPage() {
                     </>}
                 </div>
             </div>
-            {confirmLeave && (
+            {confirm && (
                 <Modal
-                    title="Leave this session?"
-                    message={confirmLeave}
-                    onClose={() => setConfirmLeave(null)}
-                    onConfirm={leaveNow}
-                    cancelLabel="Stay"
-                    confirmLabel="Leave anyway"
+                    title={confirm.action === 'leave' ? 'Leave this session?' : 'Rejoin this session?'}
+                    message={confirm.action === 'leave' ? confirm.message : `${confirm.message} Rejoining starts over as a new member.`}
+                    onClose={() => setConfirm(null)}
+                    onConfirm={confirm.action === 'leave' ? leaveNow : rejoinNow}
+                    cancelLabel={confirm.action === 'leave' ? 'Stay' : 'Not now'}
+                    confirmLabel={confirm.action === 'leave' ? 'Leave anyway' : 'Rejoin anyway'}
                 />
             )}
         </main>

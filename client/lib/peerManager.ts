@@ -17,6 +17,10 @@ import { connectionCode } from './verification'
  * thing retried, once, is answering an offer: if that fails before our ANSWER
  * went out, the offerer can't tell, so a new connection can answer the same offer.
  *
+ * Losing the signaling socket doesn't touch the links: the server holds our
+ * place while we reconnect (sessionConnection.ts), and PEER_LEFT arrives only
+ * for a member that didn't come back in time.
+ *
  * No React here: signaling, the connection factory and the verification code
  * are injectable, so the manager can be tested with fakes.
  */
@@ -135,12 +139,14 @@ export class PeerManager<L extends PeerLink = PeerConnection> {
         if (this.selfId) return // a second JOINED would be a server bug
         this.selfId = msg.peerId
         // We're the newest member: connect to everyone already here.
-        for (const peerId of msg.peers) {
-          if (peerId === this.selfId || this.entries.has(peerId)) continue
-          const link = this.addPeer(peerId, 'initiator')
-          link.startHandshake().catch((err) => this.fail(peerId, link, err))
-        }
-        this.emitChange()
+        this.offerTo(msg.peers)
+        break
+
+      case 'RESUMED':
+        // Our signaling socket came back. Links that kept working are left
+        // alone; we connect to anyone who joined a restored session before
+        // we got back (they wait for our offer).
+        this.offerTo(msg.connect)
         break
 
       case 'PEER_JOINED':
@@ -182,6 +188,16 @@ export class PeerManager<L extends PeerLink = PeerConnection> {
         break
       }
     }
+  }
+
+  /** Starts a connection to each of `peerIds` we don't know yet. */
+  private offerTo(peerIds: string[]) {
+    for (const peerId of peerIds) {
+      if (peerId === this.selfId || this.entries.has(peerId)) continue
+      const link = this.addPeer(peerId, 'initiator')
+      link.startHandshake().catch((err) => this.fail(peerId, link, err))
+    }
+    this.emitChange()
   }
 
   /** Answers `peerId`'s offer on a new connection; `retry` allows a second attempt. */

@@ -3,6 +3,9 @@ import { useRouter } from 'next/router'
 import { SignalingClient } from '@/lib/signalingClient'
 import { SIGNALING_URL } from '@/lib/config'
 
+/** How long "Create session" waits for the server before giving up. */
+const CREATE_TIMEOUT_MS = 5000
+
 export default function Home() {
   const router = useRouter()
   const [joinCode, setJoinCode] = useState('')
@@ -17,19 +20,28 @@ export default function Home() {
     setIsLoading(true)
     setError('')
 
-    const signaling = new SignalingClient(SIGNALING_URL)
+    // One try, no reconnecting: if the server can't be reached, say so.
+    const signaling = new SignalingClient(SIGNALING_URL, { reconnect: false })
+    let settled = false
+    const finish = (failure: string | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signaling.close()
+      setIsLoading(false)
+      if (failure) setError(failure)
+    }
+    const timer = setTimeout(() => finish("Can't reach the server. Check your connection and try again."), CREATE_TIMEOUT_MS)
 
-    const unsub = signaling.onMessage((msg) => {
-      if (msg.type === 'SESSION_CREATED') {
-        unsub()
-        signaling.close()
-        setIsLoading(false)
-
-        router.push(`/session/${msg.code}?role=initiator`)
-      }
+    signaling.onOpen(() => signaling.send({ type: 'CREATE_SESSION' }))
+    signaling.onStatus((status) => {
+      if (status === 'closed') finish("Can't reach the server. Check your connection and try again.")
     })
-
-    signaling.send({ type: 'CREATE_SESSION' })
+    signaling.onMessage((msg) => {
+      if (msg.type !== 'SESSION_CREATED') return
+      finish(null)
+      router.push(`/session/${msg.code}?role=initiator`)
+    })
   }
 
   // ============================================================================

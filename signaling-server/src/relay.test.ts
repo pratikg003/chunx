@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
 import { handleClose, handleMessage } from './relay';
+import { GRACE_MS } from './config';
 import type { ServerMessage } from './protocol';
 
 interface FakeSocket {
@@ -8,6 +9,7 @@ interface FakeSocket {
     OPEN: number;
     sent: ServerMessage[];
     send(data: string): void;
+    terminate(): void;
 }
 
 type Sock = FakeSocket & WebSocket;
@@ -20,6 +22,7 @@ function fakeSocket(): Sock {
         send(data: string) {
             this.sent.push(JSON.parse(data));
         },
+        terminate() {},
     };
     return ws as Sock;
 }
@@ -34,13 +37,13 @@ function createSession(): string {
     return created.code;
 }
 
-/** Joins and returns the socket with its assigned peerId. */
-function join(code: string): { ws: Sock; id: string } {
+/** Joins and returns the socket with its assigned peerId and resume token. */
+function join(code: string): { ws: Sock; id: string; token: string } {
     const ws = fakeSocket();
     handleMessage(ws, msg({ type: 'JOIN_SESSION', code }));
     const joined = ws.sent[0];
     if (joined?.type !== 'JOINED') throw new Error('expected JOINED');
-    return { ws, id: joined.peerId };
+    return { ws, id: joined.peerId, token: joined.resumeToken };
 }
 
 function group(n: number) {
@@ -65,7 +68,7 @@ describe('relay', () => {
         const first = fakeSocket();
         handleMessage(first, msg({ type: 'JOIN_SESSION', code }));
         expect(first.sent).toEqual([
-            { type: 'JOINED', peerId: expect.any(String), peers: [], broadcastHolder: null },
+            { type: 'JOINED', peerId: expect.any(String), resumeToken: expect.any(String), peers: [], broadcastHolder: null },
         ]);
         expect(ws.sent).toHaveLength(1);
     });
@@ -79,6 +82,7 @@ describe('relay', () => {
         expect(joined).toEqual({
             type: 'JOINED',
             peerId: expect.any(String),
+            resumeToken: expect.any(String),
             peers: [a.id, b.id],
             broadcastHolder: null,
         });
@@ -202,26 +206,100 @@ describe('relay', () => {
         });
     });
 
-    it('sends PEER_LEFT to every remaining member on close', () => {
-        const { peers: [a, b, c] } = group(3);
-        handleClose(a.ws);
-        expect(b.ws.sent.at(-1)).toEqual({ type: 'PEER_LEFT', peerId: a.id });
-        expect(c.ws.sent.at(-1)).toEqual({ type: 'PEER_LEFT', peerId: a.id });
-        expect(since(b.ws, () => handleClose(a.ws))).toEqual([]); // second close is a no-op
-    });
+    describe('socket close', () => {
+        afterEach(() => {
+            vi.useRealTimers();
+        });
 
-    it('releases the lock when its holder disconnects', () => {
-        const { peers: [a, b, c] } = group(3);
-        handleMessage(a.ws, msg({ type: 'BROADCAST_CLAIM' }));
-        const toB = since(b.ws, () => handleClose(a.ws));
-        expect(toB).toEqual([
-            { type: 'PEER_LEFT', peerId: a.id },
-            { type: 'BROADCAST_STATE', holder: null },
-        ]);
-        expect(c.ws.sent.at(-1)).toEqual({ type: 'BROADCAST_STATE', holder: null });
+        it('sends PEER_LEFT to every remaining member once the grace period ends', () => {
+            vi.useFakeTimers();
+            const { peers: [a, b, c] } = group(3);
+            expect(since(b.ws, () => handleClose(a.ws, 1006))).toEqual([]); // dropped, not closed
+            const toB = since(b.ws, () => vi.advanceTimersByTime(GRACE_MS));
+            expect(toB).toEqual([{ type: 'PEER_LEFT', peerId: a.id }]);
+            expect(c.ws.sent.at(-1)).toEqual({ type: 'PEER_LEFT', peerId: a.id });
+            expect(since(b.ws, () => handleClose(a.ws))).toEqual([]); // second close is a no-op
+        });
 
-        handleMessage(b.ws, msg({ type: 'BROADCAST_CLAIM' }));
-        expect(b.ws.sent.at(-2)).toEqual({ type: 'BROADCAST_GRANTED' });
+        it('lets a member go at once when it closed the socket on purpose (1000) or its page went away (1001)', () => {
+            const { peers: [a, b, c] } = group(3);
+            handleMessage(a.ws, msg({ type: 'BROADCAST_CLAIM' }));
+            expect(since(c.ws, () => handleClose(a.ws, 1001))).toEqual([
+                { type: 'PEER_LEFT', peerId: a.id },
+                { type: 'BROADCAST_STATE', holder: null },
+            ]);
+            expect(since(c.ws, () => handleClose(b.ws, 1000))).toEqual([{ type: 'PEER_LEFT', peerId: b.id }]);
+        });
+
+        it('releases the lock when its holder does not come back', () => {
+            vi.useFakeTimers();
+            const { peers: [a, b, c] } = group(3);
+            handleMessage(a.ws, msg({ type: 'BROADCAST_CLAIM' }));
+            handleClose(a.ws);
+            const toB = since(b.ws, () => vi.advanceTimersByTime(GRACE_MS));
+            expect(toB).toEqual([
+                { type: 'PEER_LEFT', peerId: a.id },
+                { type: 'BROADCAST_STATE', holder: null },
+            ]);
+            expect(c.ws.sent.at(-1)).toEqual({ type: 'BROADCAST_STATE', holder: null });
+
+            handleMessage(b.ws, msg({ type: 'BROADCAST_CLAIM' }));
+            expect(b.ws.sent.at(-2)).toEqual({ type: 'BROADCAST_GRANTED' });
+        });
+
+        it('resumes a member inside the grace period: RESUMED, then what it missed, and no PEER_LEFT', () => {
+            vi.useFakeTimers();
+            const { code, peers: [a, b] } = group(2);
+            handleMessage(a.ws, msg({ type: 'BROADCAST_CLAIM' }));
+            handleClose(a.ws);
+
+            // Meanwhile someone joins and offers to a.
+            const c = join(code);
+            const sdp = { type: 'offer', sdp: 'v=0' };
+            handleMessage(c.ws, msg({ type: 'OFFER', to: a.id, sdp }));
+            vi.advanceTimersByTime(GRACE_MS - 1);
+
+            const a2 = fakeSocket();
+            handleMessage(a2, msg({ type: 'RESUME_SESSION', code, peerId: a.id, resumeToken: a.token, holding: true }));
+            expect(a2.sent).toEqual([
+                { type: 'RESUMED', connect: [] },
+                { type: 'PEER_JOINED', peerId: c.id },
+                { type: 'OFFER', from: c.id, sdp },
+            ]);
+            vi.advanceTimersByTime(GRACE_MS);
+            expect(b.ws.sent.filter((m) => m.type === 'PEER_LEFT' || m.type === 'BROADCAST_STATE')).toEqual([
+                { type: 'BROADCAST_STATE', holder: a.id },
+            ]);
+
+            // The resumed socket is a full member again: routing and the lock.
+            handleMessage(a2, msg({ type: 'ANSWER', to: c.id, sdp }));
+            expect(c.ws.sent.at(-1)).toEqual({ type: 'ANSWER', from: a.id, sdp });
+            expect(since(b.ws, () => handleMessage(a2, msg({ type: 'BROADCAST_RELEASE' })))).toEqual([
+                { type: 'BROADCAST_STATE', holder: null },
+            ]);
+        });
+
+        it('answers a resume it cannot honour with RESUME_FAILED', () => {
+            const { code, peers: [a] } = group(1);
+            const ws = fakeSocket();
+            handleMessage(ws, msg({ type: 'RESUME_SESSION', code, peerId: a.id, resumeToken: 'x'.repeat(22), holding: false }));
+            expect(ws.sent).toEqual([{ type: 'RESUME_FAILED' }]);
+        });
+
+        it('restores a session the server forgot, and the returning broadcaster takes the lock', () => {
+            const code = 'QRSTU';
+            const a = fakeSocket();
+            handleMessage(a, msg({ type: 'RESUME_SESSION', code, peerId: 'aaaaaaaa', resumeToken: 'a'.repeat(22), holding: false }));
+            expect(a.sent).toEqual([{ type: 'RESUMED', connect: [] }]);
+
+            const b = fakeSocket();
+            handleMessage(b, msg({ type: 'RESUME_SESSION', code, peerId: 'bbbbbbbb', resumeToken: 'b'.repeat(22), holding: true }));
+            expect(b.sent).toEqual([
+                { type: 'RESUMED', connect: [] },
+                { type: 'BROADCAST_STATE', holder: 'bbbbbbbb' },
+            ]);
+            expect(a.sent.at(-1)).toEqual({ type: 'BROADCAST_STATE', holder: 'bbbbbbbb' });
+        });
     });
 
     it('ignores invalid JSON and non-object messages', () => {

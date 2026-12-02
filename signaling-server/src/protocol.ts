@@ -8,6 +8,10 @@
 export type ClientMessage =
     | { type: 'CREATE_SESSION' }
     | { type: 'JOIN_SESSION'; code: string }
+    // Rebinds a new socket to a member whose socket closed (see GRACE_MS), or
+    // recreates the session after a server restart. `holding`: the client is
+    // broadcasting, so a recreated session gives it the lock back.
+    | { type: 'RESUME_SESSION'; code: string; peerId: string; resumeToken: string; holding: boolean }
     // Routed to the member whose peerId is `to`; the server replaces `to` with `from`.
     | { type: 'OFFER'; to: string; sdp: RTCSessionDescriptionInit }
     | { type: 'ANSWER'; to: string; sdp: RTCSessionDescriptionInit }
@@ -20,8 +24,13 @@ export type ClientMessage =
 // Messages SERVER ----> CLIENT
 export type ServerMessage =
     | { type: 'SESSION_CREATED'; code: string }
-    // Reply to JOIN_SESSION: your peerId, the other members, and who holds the broadcast lock.
-    | { type: 'JOINED'; peerId: string; peers: string[]; broadcastHolder: string | null }
+    // Reply to JOIN_SESSION: your peerId, the secret that lets you resume it, the
+    // other members, and who holds the broadcast lock.
+    | { type: 'JOINED'; peerId: string; resumeToken: string; peers: string[]; broadcastHolder: string | null }
+    // Reply to RESUME_SESSION. Messages held for you follow. `connect`: members
+    // you must offer to (they joined a recreated session before you came back).
+    | { type: 'RESUMED'; connect: string[] }
+    | { type: 'RESUME_FAILED' }
     | { type: 'PEER_JOINED'; peerId: string }
     | { type: 'PEER_LEFT'; peerId: string }
     | { type: 'SESSION_NOT_FOUND' }

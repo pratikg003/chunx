@@ -111,7 +111,11 @@ export interface BroadcastSessionOptions {
   /** Calls `fn` every `ms` until the returned function is called (default setInterval). */
   every?: (ms: number, fn: () => void) => () => void
   tuning?: Partial<RunTuning>
+  /** A claim with no answer by then fails (default 10 s): the server may be unreachable. */
+  claimTimeoutMs?: number
 }
+
+const CLAIM_TIMEOUT_MS = 10_000
 
 function every(ms: number, fn: () => void): () => void {
   const id = setInterval(fn, ms)
@@ -129,6 +133,7 @@ export class BroadcastSession {
   /** A file waiting for the lock, or a send that failed before it started. */
   private pending: { file: File; phase: 'claiming' | 'failed'; error: string | null } | null = null
   private early: { from: string; msg: SwarmMessage }[] = []
+  private claimTimer: ReturnType<typeof setTimeout> | null = null
   private readonly listeners = new Set<(view: BroadcastView) => void>()
   private destroyed = false
   private readonly removed: string[] = []
@@ -232,10 +237,25 @@ export class BroadcastSession {
       this.emit()
       return
     }
-    this.pending = { file, phase: 'claiming', error: null }
+    const pending = { file, phase: 'claiming' as const, error: null }
+    this.pending = pending
     this.denied = null
     this.opts.sendSignal({ type: 'BROADCAST_CLAIM' })
+    // Signaling may be down: don't wait for the answer forever. A grant that
+    // comes later finds no claim and is given back (onGranted).
+    if (this.claimTimer) clearTimeout(this.claimTimer)
+    this.claimTimer = setTimeout(() => {
+      this.claimTimer = null
+      if (this.destroyed || this.pending !== pending) return
+      this.pending = { file, phase: 'failed', error: "Couldn't reach the server to start the broadcast. Try again." }
+      this.emit()
+    }, this.opts.claimTimeoutMs ?? CLAIM_TIMEOUT_MS)
     this.emit()
+  }
+
+  /** We are sending a broadcast (and so hold the lock). */
+  isBroadcasting(): boolean {
+    return this.run instanceof SendRun && this.run.serving
   }
 
   /** Stop our broadcast (or our pending claim). */
@@ -285,6 +305,7 @@ export class BroadcastSession {
     if (this.destroyed) return
     this.run?.destroy()
     this.destroyed = true
+    if (this.claimTimer) clearTimeout(this.claimTimer)
     for (const { off } of this.channels.values()) off()
     this.channels.clear()
     this.listeners.clear()
