@@ -38,7 +38,7 @@ There is no separate encryption layer: WebRTC's DTLS already encrypts transfers 
 | 2.8 | [Broadcast UX and README](phase-2-mesh/2.8-broadcast-ux.md) | 2.7 | done |
 | 3.1 | [Build fix and CI](phase-3-hardening/3.1-build-and-ci.md) | 2.8 | done |
 | 3.2 | [Saving a finished file](phase-3-hardening/3.2-saving-a-finished-file.md) | 3.1 | done |
-| 3.3 | [Signaling resilience](phase-3-hardening/3.3-signaling-resilience.md) | 3.1 | todo |
+| 3.3 | [Signaling resilience](phase-3-hardening/3.3-signaling-resilience.md) | 3.1 | done |
 | 3.4 | [Input limits and session access](phase-3-hardening/3.4-input-limits-and-access.md) | 3.1 | todo |
 | 3.5 | [Large files and sender failures](phase-3-hardening/3.5-large-files-and-sender-failures.md) | 3.1 | todo |
 | 3.6 | [Deployment](phase-3-hardening/3.6-deployment.md) | 3.3, 3.4 | todo |
