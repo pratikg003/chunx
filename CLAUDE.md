@@ -73,7 +73,7 @@ The signaling URL lives only in `client/lib/config.ts` (`SIGNALING_URL`): `NEXT_
   - `scheduler.ts`: `Scheduler` decides what a receiver requests.
     - It is event-driven: call `schedule(now, canVerify)` after every BITFIELD, HAVE, DONE, PIECE or REJECT, and after a peer is added or removed.
     - It owns the `RemotePeerState`s, so a peer's holdings change only through `applyBitfield`/`applyHave`/`applyDone`.
-    - Rarest chunks go first, and the first 4 are picked at random. Each peer keeps 2–32 requests open, sized from its throughput. Receivers are asked before the broadcaster.
+    - Rarest chunks go first, and the first 4 are picked at random. Picks come only from the `windowChunks` (1024, 64 MB) chunks after the lowest missing one, unless nothing there can be asked: a write far past the end of what's written makes NTFS zero-fill the gap (a random first chunk in a multi-GB file stalled the start for tens of seconds). Each peer keeps 2–32 requests open, sized from its throughput. Receivers are asked before the broadcaster.
     - A non-broadcaster peer is asked only for chunks whose hash we hold.
     - A (peer, chunk) pair is asked at most once while open or answered. `onDropped` makes it askable again at once. A REJECT or a timeout makes it askable after `retryMs` (2 s), or at once on `removePeer`.
     - `expire(now)` (run on the receiver's tick) cancels requests older than `4 ×` the time that peer's open requests should take, clamped to 3–30 s (10 s with no recent data), and halves the peer's pipeline cap; each delivered chunk adds one back.
