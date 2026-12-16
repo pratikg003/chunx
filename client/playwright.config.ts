@@ -47,7 +47,11 @@ export default defineConfig({
         },
         {
             command: appCommand,
-            env: { NEXT_PUBLIC_SIGNALING_URL: `ws://localhost:${SIGNALING_PORT}`, ...(PROD ? prodEnv : {}) },
+            env: {
+                NEXT_PUBLIC_SIGNALING_URL: `ws://localhost:${SIGNALING_PORT}`,
+                NEXT_PUBLIC_SHOW_VERIFICATION: '1',
+                ...(PROD ? prodEnv : {}),
+            },
             url: `http://localhost:${APP_PORT}`,
             timeout: PROD ? 300_000 : 120_000,
             reuseExistingServer: false,

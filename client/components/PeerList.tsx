@@ -1,3 +1,4 @@
+import { SHOW_VERIFICATION } from '@/lib/config'
 import type { PeerInfo } from '@/lib/peerManager'
 import { peerName, shortId } from '@/lib/peerName'
 import type { BroadcastView, MemberProgress } from '@/lib/swarm/session'
@@ -33,7 +34,7 @@ const STATE_DOT: Record<PeerInfo['state'], string> = {
  */
 export function PeerList({ selfId, peers, broadcast, verify, onVerifyChange, onLeave }: Props) {
   const members = liveMembers(broadcast)
-  const anyUnverified = peers.some(
+  const anyUnverified = SHOW_VERIFICATION && peers.some(
     (p) => p.state === 'connected' && Array.isArray(p.code) && (verify[p.peerId] ?? 'unverified') === 'unverified'
   )
 
@@ -124,7 +125,7 @@ function PeerRow({ peer, member, removed, status, onStatusChange, onLeave }: Row
       </div>
 
       {mismatched ? <Mismatched peer={peer} onLeave={onLeave} />
-        : peer.state === 'connected' && <Code peer={peer} status={status} onStatusChange={onStatusChange} />}
+        : SHOW_VERIFICATION && peer.state === 'connected' && <Code peer={peer} status={status} onStatusChange={onStatusChange} />}
       {peer.state === 'failed' && !mismatched && (removed ? (
         <p data-testid="peer-removed" className="mt-2 text-sm text-red-300">
           Disconnected for sending file data that failed its integrity check. Its bad chunks were thrown away and fetched
