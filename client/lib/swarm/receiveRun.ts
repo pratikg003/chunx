@@ -319,6 +319,11 @@ export class ReceiveRun {
     this.leave('declined')
   }
 
+  /** A save location was picked and the file isn't written there yet. */
+  get saveChosen(): boolean {
+    return this.saveHandle !== null && !this.saved
+  }
+
   /** Where to save the file; it is exported once complete (now, if it already is). */
   setSaveHandle(handle: ExportHandle) {
     this.saveHandle = handle

@@ -161,9 +161,11 @@ interface ReceiveProps {
 function ReceiveCard({ t, view, canSave, onDecline, onSave }: ReceiveProps) {
   const sender = peerName(t.senderId)
   const removed = view.removed.filter((id) => t.members.some((m) => m.peerId === id))
-  const saveButton = canSave && !t.saved && !t.saving && (
+  // Before the file is complete, the button only picks where it will go.
+  const arrived = t.phase === 'complete'
+  const saveButton = canSave && !t.saved && !t.saving && !t.saveChosen && (
     <button onClick={onSave} className={`${BUTTON} text-white bg-blue-600 hover:bg-blue-500`}>
-      {t.saveError ? 'Retry save…' : 'Save as…'}
+      {t.saveError ? 'Retry save…' : arrived ? 'Save as…' : 'Choose where to save…'}
     </button>
   )
   const notes = (
@@ -222,6 +224,12 @@ function ReceiveCard({ t, view, canSave, onDecline, onSave }: ReceiveProps) {
               Decline
             </button>
           </div>
+          {t.saveChosen && (
+            <p className="mt-2 text-xs text-blue-300" data-testid="save-chosen">
+              Save location chosen. The file is written there automatically once every chunk has arrived and been
+              checked; until then it stays empty.
+            </p>
+          )}
           {notes}
         </>
       )

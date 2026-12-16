@@ -79,6 +79,8 @@ export type ReceiveView = {
   group: GroupStats
   saved: boolean
   saving: boolean
+  /** A save location was picked before the file was complete: it is written there once it is. */
+  saveChosen: boolean
   saveError: string | null
   /** The memory fallback holds a large file. */
   memoryWarning: boolean
@@ -440,7 +442,7 @@ export class BroadcastSession {
       role: 'receive', phase: run.phase, fileName: run.manifest.name, size: run.manifest.size,
       progress: run.progress, senderId: run.senderId, peers: run.peerCount, orphaned: run.orphaned, serving: run.serving,
       stalled: run.stalled, members: run.members, group: run.group,
-      saved: run.saved, saving: run.saving, saveError: run.saveError,
+      saved: run.saved, saving: run.saving, saveChosen: run.saveChosen, saveError: run.saveError,
       memoryWarning: run.memoryWarning, lowSpaceWarning: run.lowSpaceWarning, error: run.error,
     }
   }

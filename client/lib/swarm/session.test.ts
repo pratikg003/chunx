@@ -584,6 +584,23 @@ describe('BroadcastSession', () => {
     expect(receiver.getView().discarded).toBeNull()
   })
 
+  it('says a save location picked mid-transfer is used once the file is complete', async () => {
+    const { sessions } = network(2, (from) => (from === 'p0' ? { delayMs: 5 } : {}))
+    const [sender, receiver] = sessions
+    const { file, bytes } = seededFile(16 * CHUNK_SIZE)
+    sender.startBroadcast(file)
+    await vi.waitFor(() => expect(receiveView(receiver)?.phase).toBe('receiving'))
+
+    const h = fakeHandle()
+    receiver.setSaveHandle(h.handle)
+    expect(receiveView(receiver)).toMatchObject({ phase: 'receiving', saveChosen: true, saved: false })
+    expect(h.written).toHaveLength(0)
+
+    await vi.waitFor(() => expect(receiveView(receiver).saved).toBe(true), WAIT)
+    expect(receiveView(receiver).saveChosen).toBe(false)
+    expect(await sameBytes(new Blob(h.written), bytes)).toBe(true)
+  })
+
   it('replays frames that arrive before the MANIFEST', async () => {
     // The sender's channel to p1 is slow, so p2's BITFIELD reaches p1 first.
     const { sessions } = network(3, (from, to) => (from === 'p0' && to === 'p1' ? { delayMs: 30 } : {}))
