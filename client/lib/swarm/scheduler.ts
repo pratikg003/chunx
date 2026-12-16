@@ -9,6 +9,12 @@
 // - Rarest first: chunks held by the fewest connected peers go first, in
 //   random order within a rarity level. Until we hold `randomFirst` chunks,
 //   picks ignore rarity, so peers don't all start on the same chunks.
+// - Window: picks come from the `windowChunks` chunks starting at the lowest
+//   one we miss, so the store is written roughly front to back. A write far
+//   past the end of what was written so far makes some filesystems (NTFS)
+//   zero-fill the gap first: random picks across a multi-GB file stalled the
+//   start for tens of seconds. Only when nothing in the window can be asked
+//   does the rest of the file count.
 // - Pipeline: each peer gets enough open requests to cover `pipelineMs` at
 //   its measured throughput, at least minPipeline and at most maxPipeline
 //   (or its cap, lowered by timeouts).
@@ -57,6 +63,8 @@ export interface SchedulerTuning {
   pipelineMs: number
   /** Pick at random, ignoring rarity, until we hold this many chunks. */
   randomFirst: number
+  /** Chunks from the lowest missing one that picks come from (0: the whole file). */
+  windowChunks: number
   /** Bad chunks from one peer before onCorrupt() says to stop using it. */
   maxCorrupt: number
   /** A REJECTed or timed-out pair may be asked again after this long. */
@@ -77,6 +85,7 @@ export const SCHEDULER_DEFAULTS: SchedulerTuning = {
   maxPipeline: 32,
   pipelineMs: 1000,
   randomFirst: 4,
+  windowChunks: 1024,
   maxCorrupt: 3,
   retryMs: 2000,
   timeoutFactor: 4,
@@ -133,6 +142,8 @@ export class Scheduler {
   /** How many of our requests for each chunk are outstanding. */
   private readonly requested: Uint16Array
   private outstanding = 0
+  /** No chunk below this is missing (`have` only grows). */
+  private low = 0
   /** RETRY pairs in the order they become askable (retryMs is fixed, so FIFO). */
   private retries: { peerId: string; index: number; at: number }[] = []
   private retryHead = 0
@@ -459,12 +470,20 @@ export class Scheduler {
 
   /**
    * Missing, unrequested chunks that some peer with a free slot may be asked
-   * for, grouped by rarity, rarest first.
+   * for, grouped by rarity, rarest first. Only the window from the lowest
+   * missing chunk, unless nothing there may be asked.
    */
   private wantedBuckets(slots: Slot[], canVerify: (index: number) => boolean): number[][] {
+    while (this.low < this.chunkCount && this.have.has(this.low)) this.low++
+    const end = this.t.windowChunks > 0 ? Math.min(this.chunkCount, this.low + this.t.windowChunks) : this.chunkCount
+    const buckets = this.bucketsIn(this.low, end, slots, canVerify)
+    return buckets.length > 0 || end === this.chunkCount ? buckets : this.bucketsIn(end, this.chunkCount, slots, canVerify)
+  }
+
+  private bucketsIn(from: number, to: number, slots: Slot[], canVerify: (index: number) => boolean): number[][] {
     const merge = this.have.count < this.t.randomFirst
     const buckets: number[][] = []
-    for (let i = 0; i < this.chunkCount; i++) {
+    for (let i = from; i < to; i++) {
       const avail = this.availability[i]
       if (avail === 0 || this.requested[i] > 0 || this.have.has(i)) continue
       if (!this.anyEligible(i, slots, canVerify)) continue

@@ -66,6 +66,32 @@ describe('Scheduler', () => {
     expect(sendersPick(4).some((i) => i < 5)).toBe(true)
   })
 
+  it('picks only from the window after the lowest missing chunk, which slides as chunks arrive', () => {
+    const { s, have, states } = setup(10_000, { S: 'all' }, { minPipeline: 8, maxPipeline: 8, windowChunks: 100, randomFirst: 4 })
+    const first = s.schedule(NOW, all)
+    expect(first).toHaveLength(8)
+    expect(first.every((r) => r.index < 100)).toBe(true)
+
+    // Chunks 0-149 arrive: the window moves to 150-249.
+    for (const r of first) {
+      states.get('S')!.resolveRequest(r.index)
+      s.onReceived('S', r.index, CHUNK, NOW)
+    }
+    for (let i = 0; i < 150; i++) have.set(i)
+    const next = s.schedule(NOW, all)
+    expect(next).toHaveLength(8)
+    expect(next.every((r) => r.index >= 150 && r.index < 250)).toBe(true)
+  })
+
+  it('looks past the window when nothing in it may be asked', () => {
+    // Only receiver a is free to ask, and it holds nothing in the window (0-9)
+    // whose hash we have: it is asked for chunks after the window instead.
+    const { s } = setup(100, { a: [5, 50, 60] }, { windowChunks: 10 })
+    expect(sorted(s.schedule(NOW, all))).toEqual([req('a', 5)])
+    const { s: s2 } = setup(100, { a: [5, 50, 60] }, { windowChunks: 10 })
+    expect(sorted(s2.schedule(NOW, (i) => i !== 5))).toEqual([req('a', 50), req('a', 60)])
+  })
+
   it('keeps at least minPipeline requests open and grows with throughput up to maxPipeline', () => {
     const { s, states } = setup(100, { a: 'all', b: 'all', c: 'all' }, { minPipeline: 2, maxPipeline: 8, pipelineMs: 1000 })
     setThroughput(states.get('b')!, 5)
